@@ -1,0 +1,188 @@
+// Sound system: device registry, music synthesizers and the SCI sequencer. No SDL dependency;
+// a host pulls mixed samples with render().
+#pragma once
+#include "resource.h"
+#include "sound.h"
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace jones {
+
+constexpr int kSampleRate = 44100;
+
+// A music synthesizer. Channels are global: sound slot * 16 + MIDI channel.
+class Synth {
+public:
+	virtual ~Synth() {}
+	virtual void program(int ch, int prog) = 0;
+	virtual void control(int ch, int cc, int val) = 0;
+	virtual void noteOn(int ch, int key, int vel) = 0;
+	virtual void noteOff(int ch, int key) = 0;
+	virtual void pitchBend(int ch, int value14) = 0;
+	virtual void silence(int ch) = 0;                   // all notes off immediately
+	virtual void render(int16_t *stereo, int frames) = 0;   // mixes into the buffer
+	virtual void tick() {}                              // the driver's 60 Hz service call, on the sequencer's clock
+	// Hardware voices this output shares out per channel with controller 75 (0 = it does not need them).
+	virtual int hardwareVoices() const { return 0; }
+	// The game's reverb setting (0-10, an entry of the driver's reverb table); only the MT-32 has reverb.
+	virtual void reverb(int) {}
+	// The game's master volume (0-15). An output that applies it itself, as mt32.drv does to each channel's volume,
+	// returns true and the mixer leaves its music alone; the others are scaled in the mix.
+	virtual bool masterVolume(int) { return false; }
+};
+
+enum class DeviceKind { Music, Speech };
+
+// One user-selectable output type.
+struct DeviceDesc {
+	std::string key;        // stable id used in config files
+	std::string name;       // shown in menus
+	DeviceKind kind;
+	int trackDevice;        // device id of the sound-resource track this output consumes (-1 = none)
+	bool needsSoundfont;
+	std::string note;       // short description
+};
+
+struct PatchBank;
+
+class SoundSystem {
+public:
+	explicit SoundSystem(const ResourceManager &rm);
+	~SoundSystem();
+
+	// --- registry ---
+	const std::vector<DeviceDesc> &devices() const { return _devices; }
+	// Selects a music device; falls back to the nearest implemented one. Returns the key actually used.
+	std::string selectMusic(const std::string &key);
+	const std::string &musicKey() const { return _musicKey; }
+	// Voices the original driver for the current music output reports (its function 0, CL): the game pauses the
+	// music under speech on a 1-voice device and swaps in simpler songs at start on 3 voices or fewer.
+	int polyphony() const;
+	bool implemented(const std::string &key) const;
+	// Where the soundfont for GM / MT-32 emulation was found ("" if none).
+	void setSoundfont(const std::string &path) { _sfPath = path; }
+	std::string findSoundfont() const;
+	const std::string &soundfontInUse() const { return _sfPath; }
+	// MT-32 control ROM the emulation uses ("" = none found; the MT-32 choice then uses the soundfont).
+	const std::string &mt32RomInUse() const { return _mt32Roms; }
+	std::vector<std::string> mt32RomDirs() const;
+
+	// --- playback (called from the VM thread) ---
+	int init(int soundNumber, bool effect = false);   // returns a handle (> 0) or 0; effect = a sound effect rather than music
+	void dispose(int handle);
+	void play(int handle, int loop, int volume);
+	void stop(int handle);
+	void pause(int handle, bool on);
+	void setVolume(int handle, int vol);
+	void setLoop(int handle, int loop);
+	void fade(int handle, int target, int ticksPerStep, int step, bool stopAfter);
+	void sendMidi(int handle, int channel, int status, int a, int b);
+	bool signalOf(int handle, int &signal, int &dataInc, int &min, int &sec, int &frame);   // consumes the signal
+	bool isPlaying(int handle);
+	void masterVolume(int v);
+	int masterVolume() const { return _master; }
+	// Global reverb (DoSound 19). Every song in the game asks for this one; the interpreter starts at 0.
+	int reverb() const { return _reverb; }
+	int reverb(int v);   // sets it (0-10; others ignored) and returns the previous setting
+	void stopAll();
+	// Game-clock mode: the sequencers, cues and speech position advance only when the game's virtual clock does
+	// (advanceTo), never with the audio device's own timing, so the same inputs always give the game the same
+	// sound signals. The audio thread then only renders what the sequencers have already sent to the synth.
+	void setExternalClock(bool on);
+	void resetClock() { std::lock_guard<std::mutex> lk(_mu); _vmTick = 0; _speechVmOn = false; }
+	// A fresh game (new or restored): forget every sound the previous one had, so stale handles and elapsed times can't leak in.
+	void reset();
+	void advanceTo(uint32_t tick);
+	// Player volume levels, 0..100 percent, applied on top of what the game asks for.
+	void musicGain(int pct) { _musicGain = pct < 0 ? 0 : pct > 100 ? 100 : pct; refreshVolumes(); }
+	void sfxGain(int pct) { _sfxGain = pct < 0 ? 0 : pct > 100 ? 100 : pct; refreshVolumes(); }
+	void speechGain(int pct) { _speechGain = pct < 0 ? 0 : pct > 100 ? 100 : pct; }
+	int musicGain() const { return _musicGain; }
+	int sfxGain() const { return _sfxGain; }
+	int speechGain() const { return _speechGain; }
+
+	// --- digital speech (audio001.002) ---
+	// Returns the clip length in 60 Hz ticks, or 0 if the clip does not exist.
+	int speechPlay(int number);
+	void speechStop();
+	void speechPause(bool on);
+	int speechPosition();                // ticks since start, -1 when not playing
+	void speechRate(int hz) { _speechRate = hz; }
+	// The clip being spoken now (its audio number), or -1.
+	int speechNumber() { return speechPosition() >= 0 ? _speechNum : -1; }
+	bool silentLines = true;   // floppy speech data: lines take their spoken time in silence (off in online games, which keep 0.7.1's timing)
+	int talkerClip = -1;   // the last clip lip-synced to a talker (DoSync start): the floppy printed those lines with the bubble's tail at the talker
+	void speechVolume(int v) { _speechVol = v < 0 ? 0 : v > 127 ? 127 : v; }
+	// Speech output type: "dac-sb", "dac-tandy", "dac-ps1", "dac-disney"
+	std::string selectSpeech(const std::string &key);
+	const std::string &speechKey() const { return _speechKey; }
+	bool speechImplemented(const std::string &key) const;
+	// Red-book track: found from a .cue/.bin image (JONES_CDCUE, next to the game files, or one level up).
+	bool cdAudioAvailable();
+
+	// --- host side (audio thread or offline renderer) ---
+	void render(int16_t *stereo, int frames);
+
+private:
+	struct Playing;
+	void advance(Playing &p);
+	int effVol(const Playing &p) const;
+	void refreshVolumes();
+	int _musicGain = 100, _sfxGain = 100, _speechGain = 100;
+	void dispatch(Playing &p, const MidiEvent &e);
+	void buildSongFor(Playing &p);
+	void assignVoices();
+	void tickAll();
+	std::map<int, int> _voicesSent;   // synth channel -> voices last given with controller 75
+	bool _voicesDirty = false;
+	uint32_t _playSerial = 0;
+	std::shared_ptr<SoundRes> load(int number);
+	std::unique_ptr<Synth> makeSynth(const std::string &key);
+
+	const ResourceManager &_rm;
+	std::vector<DeviceDesc> _devices;
+	std::string _musicKey, _sfPath;
+	bool _synthMaster = false;
+	std::vector<int16_t> _speechBuf;   // the current synth applies the master volume itself
+	std::unique_ptr<Synth> _synth;
+	std::shared_ptr<PatchBank> _bank;
+	void *_sfBase = nullptr;      // shared soundfont (tsf*)
+	std::string _sfBasePath;
+	std::map<int, std::shared_ptr<SoundRes>> _cache;
+	std::vector<std::unique_ptr<Playing>> _sounds;   // index + 1 = handle
+	std::mutex _mu;
+	int _master = 12;
+	std::string _mt32Roms;
+	int _reverb = 0;
+	// speech state
+	struct SpeechMap { uint32_t offset, size; };
+	std::map<int, SpeechMap> _speechMap;
+	bool _speechMapLoaded = false;
+	std::vector<uint8_t> _speech;        // current clip, unsigned 8-bit
+	std::vector<int16_t> _cdClip;        // current red-book clip, stereo 44.1 kHz
+	bool _cdMode = false;
+	std::string _cdBin; uint64_t _cdStart = 0; bool _cdProbed = false;
+	std::map<int, SpeechMap> _cdMap;
+	size_t _speechPos = 0;               // in source samples
+	double _speechFrac = 0;
+	bool _speechOn = false, _speechPaused = false;
+	int _speechRate = 11025, _speechVol = 127;
+	int _speechNum = -1;                      // number of the clip last started (for captions)
+	std::string _speechKey = "dac-sb";
+	int _dacRate = 11025, _dacBits = 8;  // emulated output chip
+	int _tickFrac = 0;
+	bool _external = false;
+	class TimedSynth *_timed = nullptr;   // _synth, which stamps each message with its tick (see audio.cpp)
+	uint32_t _vmTick = 0;                     // game-clock ticks the sequencers have been advanced to
+	bool _speechVmOn = false;                 // speech as the game sees it (game-clock position)
+	int _speechVmPos = 0, _speechVmLen = 0;
+};
+
+// Downloads the MIT-licensed FluidR3_GM soundfont (about 148 MB) to dest using the system curl.
+bool downloadSoundfont(const std::string &dest);
+
+} // namespace jones

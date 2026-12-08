@@ -1,0 +1,868 @@
+// Take-a-turn online play. A game is one deterministic timeline: it starts from a fresh VM seeded from the game id, and
+// each turn is the list of inputs the active player fed it. The server keeps the logs in order; every client rebuilds
+// the position by replaying them, then plays its own turn live and uploads the log when the turn ends.
+//
+// Setup first: segment k (k < players) is seat k choosing their goals; it ends at the poll where the goal screen closes.
+// The title, player-count and character screens are decided by the lobby and clicked through unseen. After that, the turn
+// changes exactly when global 302 (the active player object) changes. A segment (turn) ends at the poll where the hook
+// first sees the change; events belong to the segment in which they were handed to the game. Segment k is played by
+// seat k % players.
+#pragma once
+#include "netclient.h"
+#include "sdl_frontend.h"
+#include "vm.h"
+#include "log.h"
+#include <SDL.h>
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <string>
+#include <vector>
+
+namespace jones {
+
+struct OnlineLeave {};   // thrown out of the VM to go back to the title/menu (the game stays on the server)
+
+class TurnPlay {
+public:
+	struct Hooks {
+		std::function<void(bool)> mute;                        // true while fast-forwarding a replay
+		std::function<void(const std::string &)> notice;       // modal message
+		std::function<std::vector<std::string>(int seq)> chatDuring;   // chat lines said after turn `seq` was played, for the recap card
+		std::function<bool()> speaking;                        // a voice line is playing: a replay never fast-forwards through it
+		std::function<void()> redraw;                          // repaint the whole picture on the next poll (a still screen would stay as the fast-forward left it)
+		std::function<void()> present;                         // show the current picture now (with its notices), while the game is held
+		bool watchAll = false;                                 // "watch from the start": every move is shown, not just the ones since my last turn
+		bool live = false;                                     // live game: moves are streamed to the other players as they happen
+		std::vector<int> avatars;                              // the character (0-3) each seat plays; used to skip the setup screens
+	};
+
+	TurnPlay(SdlFrontend &fe, NetClient &net, int gid, int mySeat, std::vector<std::string> names, Hooks h)
+		: _fe(fe), _net(net), _gid(gid), _my(mySeat), _names(std::move(names)), _h(std::move(h)) {}
+
+	// Call once the fresh VM exists, before it runs.
+	void attach(Vm &vm) {
+		_vm = &vm;
+		if (!fetch()) fail("Could not load the game from the server.");
+		_fe.resetPolls();   // the timeline counts polls from the start of this game, whatever the host did before
+		_fe.setPollHook([this](long poll) { hook(poll); });
+		_fe.setInputTap([this](long poll, const InputEvent *e, int mx, int my) { tap(poll, e, mx, my); });
+		LOGI("online %d: attached, %zu turns on the server, I am seat %d of %zu", _gid, _hist.size(), _my, _names.size());
+	}
+	~TurnPlay() { stopOut(); stopIn(); }
+	void detach() {
+		if (_mode == Live) { flushOut(_fe.polls(), true); stopOut(true); }   // quitting mid-turn: the moves so far stay on the server for next time
+		stopOut(); stopIn();
+		_fe.setPollHook(nullptr);
+		_fe.setInputTap(nullptr);
+		_fe.setInputSource(nullptr);
+		_fe.setTurbo(false);
+		if (_h.mute) _h.mute(false);
+	}
+
+	bool live() const { return _mode == Live; }
+	// The player whose live moves the game is held for (after a second without them), or empty.
+	const std::string &waitingFor() const { return _waitingFor; }
+
+	// F1 in an online game: every player's goals and how far along they are, one player per page.
+	void showStats() {
+		if (!_vm || _mode == Pre || _mode == None) return;
+		size_t shown = (size_t)_my < _names.size() ? (size_t)_my : 0;
+		for (bool again = true; again;) {
+			again = false;
+			_fe.menu("GOALS AND STATS", [&](std::vector<MenuRow> &r) {
+				r.clear();
+				statRows(r, shown);
+				r.push_back({"Next player", "", true});
+				r.push_back({"Close", "", true});
+			}, [&](int row, int) {
+				if (row == kStatRows) { shown = (shown + 1) % _names.size(); again = true; }
+				return true;
+			});
+		}
+	}
+	int seat() const { return _my; }
+	// Tab while watching a move: play the rest of it at full speed.
+	void skip() { if (_mode == Replay && _watch && !_liveWatch) { _skip = true; _fast = true; _fe.setTurbo(true); if (_h.mute) _h.mute(true); } }
+
+private:
+	struct Ev { long poll; int type, msg, mods, x, y; };
+	struct Mv { long poll; int x, y; };
+	struct Seg { std::vector<Ev> ev; std::vector<Mv> mv; long end = 0; std::string hash; };
+	enum Mode { None, Pre, Replay, Live, Wait, Resume };
+
+	// ---------- live relay ----------
+	// The active player's client posts their input in small chunks as it happens (a background thread); the others run
+	// the same turn from the stream, a little behind, and stop at the newest poll they have been given. The finished turn
+	// still goes up as the record, replaces the stream, and is checked exactly like a replayed turn.
+	std::atomic<bool> _outRun{false};
+	std::thread _outTh;
+	std::mutex _outMu;
+	struct OutJob { int base, n; long upto; std::string log; };
+	std::deque<OutJob> _jobs;
+	int _outN = 0;
+	long _outLast = 0;
+	size_t _sentEv = 0, _sentMv = 0;
+
+	void startOut() {
+		stopOut();
+		_outRun = true; _outN = 0; _outLast = segStart(_seg); _sentEv = _sentMv = 0;
+		{ std::lock_guard<std::mutex> l(_outMu); _jobs.clear(); }
+		_outTh = std::thread([this, net = _net, gid = _gid, base = (int)_seg]() mutable {
+			while (_outRun) {
+				OutJob j;
+				{
+					std::lock_guard<std::mutex> l(_outMu);
+					if (_jobs.empty()) j.n = -1; else { j = _jobs.front(); _jobs.pop_front(); }
+				}
+				if (j.n < 0) { std::this_thread::sleep_for(std::chrono::milliseconds(30)); continue; }
+				for (int tries = 0; _outRun && tries < 3; tries++) {
+					NetReply r = net.live(gid, j.base, j.n, j.upto, j.log);
+					if (r.ok) break;
+					if (r.status == 409 || r.status == 413) { _outRun = false; break; }   // not our turn any more / too big: the stream is over
+					std::this_thread::sleep_for(std::chrono::milliseconds(300));
+				}
+			}
+		});
+	}
+	void stopOut(bool drain = false) {
+		for (int i = 0; drain && i < 200 && _outRun; i++) {   // up to ~6 s for the last chunks to go out
+			{ std::lock_guard<std::mutex> l(_outMu); if (_jobs.empty()) break; }
+			std::this_thread::sleep_for(std::chrono::milliseconds(30));
+		}
+		_outRun = false;
+		if (_outTh.joinable()) _outTh.join();
+	}
+
+	// Called from the poll hook on our own live turn: everything up to the previous poll is complete.
+	void flushOut(long poll, bool force = false) {
+		if (!_outRun || (!force && poll - _outLast < 18)) return;
+		Seg c;
+		c.ev.assign(_liveSeg.ev.begin() + _sentEv, _liveSeg.ev.end());
+		c.mv.assign(_liveSeg.mv.begin() + _sentMv, _liveSeg.mv.end());
+		_sentEv = _liveSeg.ev.size(); _sentMv = _liveSeg.mv.size();
+		OutJob j{(int)_seg, _outN++, poll - 1, b64(encode(c, _outLast))};
+		_outLast = poll - 1;
+		std::lock_guard<std::mutex> l(_outMu);
+		_jobs.push_back(std::move(j));
+	}
+
+	std::atomic<bool> _inRun{false};
+	std::thread _inTh;
+	std::mutex _inMu;
+	std::vector<Ev> _inEv;
+	std::vector<Mv> _inMv;
+	long _inHorizon = -1, _inLast = 0;
+	int _inN = 0;
+	bool _inFinished = false, _inRestart = false, _inCaught = false;
+	bool _liveWatch = false;    // the segment is being followed from the stream (a placeholder sits in _hist[_seg])
+	bool _realtime = false;     // never fast-forward this segment
+
+	void startIn() {
+		stopIn();
+		{ std::lock_guard<std::mutex> l(_inMu); _inEv.clear(); _inMv.clear(); _inHorizon = -1; _inN = 0; _inFinished = _inRestart = _inCaught = false; _inLast = segStart(_seg); }
+		_inRun = true;
+		_inTh = std::thread([this, net = _net, gid = _gid, turn = (int)_seg]() mutable {
+			int since = 0;
+			while (_inRun) {
+				NetReply r = net.events(gid, since, 3);
+				if (!r.ok) { for (int i = 0; i < 10 && _inRun; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
+				const Json &evs = r.json["events"];
+				std::lock_guard<std::mutex> l(_inMu);
+				for (size_t i = 0; i < evs.size(); i++) {
+					const Json &e = evs[i];
+					since = std::max(since, (int)e["id"].num());
+					std::string k = e["kind"].str();
+					const Json &d = e["data"];
+					if (k == "live") {
+						if ((int)d["turn"].num(-1) != turn) continue;
+						int n = (int)d["n"].num(-1);
+						if (n == 0 && _inN > 0) { _inRestart = true; continue; }
+						if (n != _inN) continue;   // a chunk went missing: stall until the turn itself arrives
+						Seg c;
+						if (!decode(unb64(d["log"].str()), _inLast, c)) continue;
+						for (auto &x : c.ev) _inEv.push_back(x);
+						for (auto &x : c.mv) _inMv.push_back(x);
+						_inLast = _inHorizon = (long)d["upto"].num();
+						_inN++;
+					} else if ((k == "turn" || k == "done" || k == "skip") && (int)d["seq"].num(-1) > turn) _inFinished = true;
+				}
+				_inCaught = true;
+			}
+		});
+	}
+	void stopIn() { _inRun = false; if (_inTh.joinable()) _inTh.join(); }
+
+	// Moves what the stream delivered into the placeholder; blocks (keeping the window alive) until the stream covers `poll`.
+	void livePull(long poll) {
+		uint64_t t0 = SDL_GetTicks64();
+		bool stalled = false;
+		long horizon = -1;
+		for (;;) {
+			bool fin, restart, caught;
+			{
+				std::lock_guard<std::mutex> l(_inMu);
+				Seg &ph = _hist[_seg];
+				for (auto &x : _inEv) ph.ev.push_back(x);
+				for (auto &x : _inMv) ph.mv.push_back(x);
+				_inEv.clear(); _inMv.clear();
+				fin = _inFinished; restart = _inRestart; caught = _inCaught; horizon = _inHorizon;
+			}
+			if (restart) { stopIn(); fail(_names[_seg % _names.size()] + " started the turn again. Rejoin the game to catch up."); }
+			if (fin) { finishLive(); return; }
+			if (caught && poll <= horizon) break;
+			stalled = true;
+			holdNotice(t0);
+			InputEvent e;
+			_fe.pollRaw(e);
+			SDL_Delay(4);
+		}
+		endHold();
+		// Joined late (or the stream got ahead): fast-forward, muted, until about a second behind the player, then follow in real time.
+		const long behind = horizon - poll;
+		if (!_fast && behind > 300) { setFast(true); LOGI("online %d: catching up with the live turn (%ld polls behind)", _gid, behind); }
+		else if (_fast && behind < 60) setFast(false);
+		if (!_fast && stalled && SDL_GetTicks64() - t0 > 100) { _fe.setTurbo(true); _fe.setTurbo(false); }   // restart pacing from here instead of catching up in a burst
+	}
+
+	// Held for more than a second: say so on the picture (a still picture with stopped music looks like a hang).
+	std::string _waitingFor;
+	void endHold() {
+		if (_waitingFor.empty()) return;
+		_waitingFor.clear();
+		if (_h.mute) _h.mute(_fast);
+	}
+	void holdNotice(uint64_t t0) {
+		if (!_waitingFor.empty() || SDL_GetTicks64() - t0 < 1000) return;
+		_waitingFor = _names[_seg % _names.size()];
+		LOGI("online %d: waiting for %s's moves", _gid, _waitingFor.c_str());
+		if (_h.mute) _h.mute(true);   // the game's clock stands still: the music would hang on its last notes
+		if (_h.present) _h.present();
+	}
+
+	// The turn is on the server: swap the stream for the recorded turn (same prefix, complete).
+	void finishLive() {
+		stopIn();
+		_hist.pop_back();
+		_liveWatch = false;
+		if (!fetch() || _hist.size() <= _seg) fail("Could not load the turn that was just played.");
+	}
+	void waitFinished() {
+		uint64_t t0 = SDL_GetTicks64();
+		for (;;) {
+			bool fin;
+			{ std::lock_guard<std::mutex> l(_inMu); fin = _inFinished; }
+			if (fin) break;
+			holdNotice(t0);
+			InputEvent e;
+			_fe.pollRaw(e);
+			SDL_Delay(5);
+		}
+		endHold();
+		finishLive();
+	}
+
+	// ---------- resuming a half-played turn ----------
+	// The input chunks of the turn in progress stay on the server until the turn is posted. Coming back to your own turn,
+	// they are replayed as your input (fast, silent) up to the last recorded poll, and then you carry on live.
+	Seg _resume;
+	long _resumeUpto = 0;
+	int _resumeN = 0;
+
+	bool loadPartial() {
+		std::map<int, std::pair<std::string, long>> chunks;
+		int since = 0;
+		for (;;) {
+			NetReply r = _net.events(_gid, since, 0);
+			if (!r.ok) return false;
+			const Json &evs = r.json["events"];
+			for (size_t i = 0; i < evs.size(); i++) {
+				since = std::max(since, (int)evs[i]["id"].num());
+				const Json &d = evs[i]["data"];
+				if (evs[i]["kind"].str() == "live" && (int)d["turn"].num(-1) == (int)_seg) chunks[(int)d["n"].num(-1)] = {d["log"].str(), (long)d["upto"].num()};
+			}
+			if (evs.size() < 200) break;
+		}
+		_resume = Seg();
+		long last = segStart(_seg);
+		int n = 0;
+		for (; chunks.count(n); n++) {
+			Seg c;
+			if (!decode(unb64(chunks[n].first), last, c)) break;
+			for (auto &x : c.ev) _resume.ev.push_back(x);
+			for (auto &x : c.mv) _resume.mv.push_back(x);
+			last = chunks[n].second;
+		}
+		_resumeN = n; _resumeUpto = last;
+		return n > 0;
+	}
+
+	void goLive() {
+		_mode = Live;
+		_fe.setInputSource(nullptr);
+		_fe.setTurbo(false);
+		if (_h.mute) _h.mute(false);
+		_fe.flushInput();
+		_fe.warpMouse(_px, _py);
+		if (_h.redraw) _h.redraw();
+		_liveSeg = std::move(_resume);
+		startOut();
+		_outN = _resumeN; _outLast = _resumeUpto; _sentEv = _liveSeg.ev.size(); _sentMv = _liveSeg.mv.size();
+		LOGI("online %d: resumed your turn (segment %zu) at poll %ld, %zu events kept, dialog \"%s\"", _gid, _seg + 1, _resumeUpto, _liveSeg.ev.size(), dialogName().c_str());
+	}
+
+	// ---------- the winner's celebration ----------
+	// The game plays Jones celebrating with the winner's character at the start of the winning turn, before it records the
+	// win. That stretch is always shown at normal speed with sound, even when the rest of the replay is skipped.
+	bool winning() {
+		if (_seg < _names.size()) return false;
+		Value a = _vm->global(302);
+		if (a.isZero()) return false;
+		try {
+			if (_vm->send(a, "finStat").s() != 0) return false;
+			static const char *g[4] = {"monGoal", "hapGoal", "eduGoal", "carGoal"}, *st[4] = {"monStat", "hapStat", "eduStat", "carStat"};
+			for (int i = 0; i < 4; i++) {
+				int goal = _vm->send(a, g[i]).s();
+				if (_vm->send(a, st[i]).s() < goal) return false;
+			}
+			return true;
+		} catch (const VmError &) { return false; }
+	}
+	bool _winAnswered = false;
+	int _winWait = 0;
+	long _winAt = -1000;
+	bool _winNow = false;
+	bool ceremony(long poll) {
+		if (poll - _winAt >= 20) { _winAt = poll; _winNow = winning(); }
+		return _winNow;
+	}
+	void setFast(bool f) { if (f != _fast) { _fast = f; _fe.setTurbo(f); if (_h.mute) _h.mute(f); } }
+
+	SdlFrontend &_fe;
+	NetClient &_net;
+	int _gid, _my;
+	std::vector<std::string> _names;
+	Hooks _h;
+	Vm *_vm = nullptr;
+	std::vector<Seg> _hist;       // turns that are on the server (and already played here once replayed)
+	size_t _seg = 0;              // the segment being played
+	Mode _mode = None;
+	Value _cur;                   // active player object
+	size_t _ei = 0, _mi = 0;
+	int _px = 160, _py = 100;     // pointer as last logged
+	Seg _liveSeg;
+	bool _watch = false, _fast = false, _skip = false, _skipRest = false;
+	size_t _watchIdx = 0, _watchTotal = 0;
+	long _boxSince = -1, _held = 0;   // _held: polls kept at normal speed for dialogue that would otherwise have been skipped
+	bool _sawDialog = false, _inGoals = false;
+	long _autoNext = 0, _preStart = 0;
+	int _apx = 160, _apy = 100;   // pointer while the unseen steps run
+	std::vector<InputEvent> _auto;
+
+	[[noreturn]] void fail(const std::string &m) {
+		LOGW("online %d: %s", _gid, m.c_str());
+		if (_h.notice) _h.notice(m);
+		throw OnlineLeave();
+	}
+
+	// ---------- encoding ----------
+	static void putVar(std::string &o, unsigned long v) { while (v >= 128) { o += (char)(v | 128); v >>= 7; } o += (char)v; }
+	static bool getVar(const std::string &s, size_t &p, unsigned long &v) {
+		v = 0;
+		for (int sh = 0; p < s.size() && sh < 35; sh += 7) { unsigned char c = (unsigned char)s[p++]; v |= (unsigned long)(c & 127) << sh; if (!(c & 128)) return true; }
+		return false;
+	}
+	static unsigned long zig(long v) { return v < 0 ? ((unsigned long)(-v) << 1) - 1 : (unsigned long)v << 1; }
+	static long unzig(unsigned long v) { return (v & 1) ? -(long)((v + 1) >> 1) : (long)(v >> 1); }
+	static std::string b64(const std::string &in) {
+		static const char *t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+		std::string o;
+		for (size_t i = 0; i < in.size(); i += 3) {
+			unsigned v = (unsigned char)in[i] << 16 | (i + 1 < in.size() ? (unsigned char)in[i + 1] << 8 : 0) | (i + 2 < in.size() ? (unsigned char)in[i + 2] : 0);
+			o += t[v >> 18 & 63]; o += t[v >> 12 & 63];
+			o += i + 1 < in.size() ? t[v >> 6 & 63] : '='; o += i + 2 < in.size() ? t[v & 63] : '=';
+		}
+		return o;
+	}
+	static std::string unb64(const std::string &in) {
+		std::string o;
+		unsigned v = 0; int bits = 0;
+		for (char c : in) {
+			int d = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
+			if (d < 0) continue;
+			v = v << 6 | d; bits += 6;
+			if (bits >= 8) { bits -= 8; o += (char)(v >> bits & 255); }
+		}
+		return o;
+	}
+	static std::string encode(const Seg &s, long start) {
+		std::string o;
+		putVar(o, s.ev.size());
+		long prev = start;
+		for (auto &e : s.ev) { putVar(o, (unsigned long)(e.poll - prev)); prev = e.poll; o += (char)e.type; putVar(o, e.msg); o += (char)e.mods; putVar(o, e.x); putVar(o, e.y); }
+		putVar(o, s.mv.size());
+		prev = start;
+		int lx = 0, ly = 0;
+		for (auto &m : s.mv) { putVar(o, (unsigned long)(m.poll - prev)); prev = m.poll; putVar(o, zig(m.x - lx)); putVar(o, zig(m.y - ly)); lx = m.x; ly = m.y; }
+		return o;
+	}
+	static bool decode(const std::string &b, long start, Seg &s) {
+		size_t p = 0;
+		unsigned long n, v;
+		if (!getVar(b, p, n)) return false;
+		long prev = start;
+		for (unsigned long i = 0; i < n; i++) {
+			Ev e;
+			if (!getVar(b, p, v)) return false;
+			prev += (long)v; e.poll = prev;
+			if (p >= b.size()) return false;
+			e.type = (unsigned char)b[p++];
+			if (!getVar(b, p, v)) return false; e.msg = (int)v;
+			if (p >= b.size()) return false;
+			e.mods = (unsigned char)b[p++];
+			if (!getVar(b, p, v)) return false; e.x = (int)v;
+			if (!getVar(b, p, v)) return false; e.y = (int)v;
+			s.ev.push_back(e);
+		}
+		if (!getVar(b, p, n)) return false;
+		prev = start;
+		int lx = 0, ly = 0;
+		for (unsigned long i = 0; i < n; i++) {
+			Mv m;
+			if (!getVar(b, p, v)) return false; prev += (long)v; m.poll = prev;
+			if (!getVar(b, p, v)) return false; lx += (int)unzig(v);
+			if (!getVar(b, p, v)) return false; ly += (int)unzig(v);
+			m.x = lx; m.y = ly;
+			s.mv.push_back(m);
+		}
+		return true;
+	}
+
+	// ---------- server ----------
+	long segStart(size_t k) const { return k == 0 ? 0 : _hist[k - 1].end; }
+
+	// Pulls every turn after the ones already held. False when the server cannot be reached.
+	bool fetch() {
+		for (;;) {
+			NetReply r = _net.turns(_gid, (int)_hist.size());
+			if (!r.ok) { _lastError = r.message; return false; }
+			const Json &t = r.json["turns"];
+			for (size_t i = 0; i < t.size(); i++) {
+				if (t[i]["seq"].num() != (int)_hist.size() + 1) continue;
+				const Json &st = t[i]["state"];
+				Seg s;
+				s.end = (long)st["end"].num();
+				s.hash = st["hash"].str();
+				if (t[i]["kind"].str() == "skip" || !decode(unb64(st["log"].str()), segStart(_hist.size()), s)) { _lastError = "a turn on the server could not be read"; return false; }
+				_hist.push_back(std::move(s));
+			}
+			if (t.size() < 200) return true;
+		}
+	}
+	std::string _lastError;
+
+	// Seat of the first player who has met all four goals (the game sets finStat when it shows the winner), or -1.
+	int winnerSeat() {
+		try {
+			Value list = _vm->exportOf(1, 2);
+			for (size_t i = 0; i < _names.size(); i++) {
+				Value p = _vm->send(list, "at", {I((int)i)});
+				if (!p.isZero() && _vm->send(p, "finStat").s() != 0) return (int)i;
+			}
+		} catch (const VmError &) {}
+		return -1;
+	}
+
+	void upload(long poll, const std::string &hash, bool final) {
+		std::string st = "{\"v\":2,\"end\":" + std::to_string(poll) + ",\"hash\":" + Json::quote(hash) + ",\"log\":" + Json::quote(b64(encode(_liveSeg, segStart(_seg)))) + "}";
+		std::string sum = "{\"events\":" + std::to_string(_liveSeg.ev.size()) + "}";
+		for (;;) {
+			// The upload runs on its own thread while the "sending turn" screen is shown.
+			NetReply r;
+			std::atomic<bool> finished{false};
+			std::thread sender([&, net = _net]() mutable { r = net.postTurn(_gid, (int)_seg, st, sum, final); finished = true; });
+			try { _fe.sendingScreen([&]() { return finished.load(); }); } catch (...) { sender.join(); throw; }
+			sender.join();
+			if (r.ok) { LOGI("online %d: turn %zu uploaded (%zu events, %zu bytes)%s", _gid, _seg + 1, _liveSeg.ev.size(), st.size(), final ? " - final" : ""); return; }
+			if (r.status == 409 || r.status == 413) fail("The server did not accept your turn: " + r.message);
+			bool retry = false;
+			std::string why = r.message;
+			_fe.menu("COULD NOT SEND YOUR TURN", [&](std::vector<MenuRow> &rows) {
+				rows.clear();
+				rows.push_back({why, "", false});
+				rows.push_back({"Try again", "", true});
+				rows.push_back({"Leave (the turn is lost)", "", true});
+			}, [&](int row, int) { retry = row == 1; return true; });
+			if (!retry) throw OnlineLeave();
+		}
+	}
+
+	std::string digest() {
+		unsigned long long h = 1469598103934665603ull;
+		for (int i = 0; i < 700; i++) {
+			Value v = _vm->global(i);
+			if (v.seg != 0) continue;   // object and string pointers depend on memory layout; plain numbers are the game's state
+			h = (h ^ (unsigned)i) * 1099511628211ull;
+			h = (h ^ v.off) * 1099511628211ull;
+		}
+		char b[24];
+		snprintf(b, sizeof b, "%016llx", h);
+		return b;
+	}
+
+	// ---------- the timeline ----------
+	void beginSegment() {
+		if (_seg < _names.size() && _h.avatars.size() == _names.size()) { startPre(); return; }
+		enterMode();
+	}
+
+	static constexpr int kStatRows = 10;   // rows statRows() adds; buttons follow
+	struct PInfo { int goal[4] = {0, 0, 0, 0}, stat[4] = {0, 0, 0, 0}, cash = 0, pct = 0, wage = 0, degrees = 0, experience = 0, depend = 0; std::string title, employer; bool ok = false; };
+
+	// String number `index` of text resource `res` (the game keeps job titles and employers in resource 700).
+	std::string gameText(int res, int index) {
+		const ResEntry *e = _vm->resources().find((uint8_t)ResType::Text, (uint16_t)res);
+		std::vector<uint8_t> d;
+		if (!e || index < 0 || !_vm->resources().read(*e, d)) return std::string();
+		size_t p = 0;
+		for (int i = 0; i < index; i++) { while (p < d.size() && d[p]) p++; p++; }
+		std::string t;
+		while (p < d.size() && d[p]) t += (char)d[p++];
+		return t;
+	}
+
+	// Reads one player's goals and progress from the game (the same numbers the game's own goal screen uses).
+	PInfo readPlayer(size_t seat) {
+		PInfo pi;
+		try {
+			Value list = _vm->exportOf(1, 2);   // the game's list of players
+			Value p = _vm->send(list, "at", {I((int)seat)});
+			if (p.isZero()) return pi;
+			static const char *g[4] = {"monGoal", "hapGoal", "eduGoal", "carGoal"}, *st[4] = {"monStat", "hapStat", "eduStat", "carStat"};
+			int sg = 0, ss = 0;
+			for (int i = 0; i < 4; i++) {
+				pi.goal[i] = _vm->send(p, g[i]).s();
+				pi.stat[i] = _vm->send(p, st[i]).s();
+				sg += pi.goal[i];
+				ss += std::min(pi.stat[i], pi.goal[i]);
+			}
+			pi.cash = _vm->send(p, "cash").s();
+			pi.wage = _vm->send(p, "wage").s();
+			pi.degrees = _vm->send(p, "numDegrees").s();
+			pi.experience = _vm->send(p, "experience").s();
+			pi.depend = _vm->send(p, "dependibility").s();
+			int works = _vm->send(p, "worksAt").s();
+			if (works) { pi.employer = gameText(700, works + 71); pi.title = gameText(700, _vm->send(p, "occupation").s()); }
+			pi.pct = sg > 0 ? std::min(100, ss * 100 / sg) : 0;
+			pi.ok = true;
+		} catch (const VmError &) {}
+		return pi;
+	}
+
+	// The player card, week and cash, the four goals with their percentages, and the overall percentage (10 rows).
+	void statRows(std::vector<MenuRow> &r, size_t seat) {
+		PInfo pi = readPlayer(seat);
+		int week = _vm->global(372).s();
+		int av = seat < _h.avatars.size() ? (_h.avatars[seat] & 3) : (int)(seat & 3);
+		r.push_back({_names[seat], pi.ok ? "Week " + std::to_string(week) + "   $" + std::to_string(pi.cash) : "", false, av});
+		static const char *nm[4] = {"Wealth", "Happiness", "Education", "Career"};
+		for (int i = 0; i < 4; i++) {
+			int pc = pi.goal[i] > 0 ? std::min(100, pi.stat[i] * 100 / pi.goal[i]) : 0;
+			r.push_back({std::string(nm[i]) + (pi.ok ? "  " + std::to_string(pc) + "%  (" + std::to_string(std::min(pi.stat[i], pi.goal[i])) + " of " + std::to_string(pi.goal[i]) + ")" : ""), "", false});
+		}
+		r.push_back({std::string("All goals  ") + (pi.ok ? std::to_string(pi.pct) + "%" : ""), "", false});
+		std::string job = pi.title.empty() ? "Not working" : pi.title + " at " + pi.employer;
+		r.push_back({pi.ok ? "Job  " + job : "", "", false});
+		r.push_back({pi.ok ? "Wage  " + (pi.title.empty() ? std::string("none") : "$" + std::to_string(pi.wage) + " an hour") : "", "", false});
+		r.push_back({pi.ok ? "Degrees " + std::to_string(pi.degrees) + "  Experience " + std::to_string(pi.experience) + "  Depend " + std::to_string(pi.depend) : "", "", false});
+		r.push_back({"", "", false});
+	}
+
+	// Shown before an opponent's move plays. Returns true to watch it, false to skip ahead.
+	bool recap(size_t seat) {
+		bool watch = false;
+		// What was said while this move was pending (after the previous turn, before this one): the last few lines.
+		std::vector<std::string> said = _h.chatDuring ? _h.chatDuring((int)_seg) : std::vector<std::string>();
+		if (said.size() > 4) said.erase(said.begin(), said.end() - 4);
+		const int btn = said.empty() ? kStatRows : kStatRows - 1 + (int)said.size() + 1;   // the blank spacer row makes way for the chat header
+		_fe.menu(_names[seat] + "'S TURN" + (_watchTotal > 1 ? "  (" + std::to_string(_watchIdx) + " OF " + std::to_string(_watchTotal) + ")" : std::string()), [&](std::vector<MenuRow> &r) {
+			r.clear();
+			statRows(r, seat);
+			if (!said.empty()) {
+				r.pop_back();
+				r.push_back({"Chat", "", false});
+				for (auto &l : said) r.push_back({"  " + l, "", false});
+			}
+			r.push_back({"Watch " + _names[seat] + "'s move", "", true});
+			r.push_back({_h.watchAll ? "Skip this move" : "Skip to my turn", "", true});
+		}, [&](int row, int) { watch = row == btn; return row == btn || row == btn + 1; });
+		return watch;
+	}
+
+	void enterMode() {
+		size_t seat = _seg % _names.size();
+		_ei = _mi = 0;
+		if (_seg < _hist.size()) {
+			_mode = Replay;
+			_realtime = false; _skip = false;
+			// Watch the turns played since my own last one (everything if I have not played yet); older history is just fast-forwarded.
+			size_t lastMine = 0; bool had = false;
+			for (size_t k = 0; k < _hist.size(); k++) if (k % _names.size() == (size_t)_my) { lastMine = k; had = true; }
+			_watch = _h.watchAll || !had || _seg > lastMine;
+			if (_skipRest && !_h.watchAll) _watch = false;   // "Skip to my turn" was chosen for the moves since my last turn
+			_watchTotal = 0; _watchIdx = 0;   // this move's place among the ones being shown: "1 of 2"
+			if (_watch) for (size_t k = std::max(_names.size(), (_h.watchAll || !had) ? _names.size() : lastMine + 1); k < _hist.size(); k++) { _watchTotal++; if (k <= _seg) _watchIdx++; }
+			if (_seg < _names.size()) _watch = false;   // goal setting: never replay the choosing, the chosen levels are shown on your own goal screen
+			if (_watch && _seg >= _names.size() && recap(seat) == false) { _watch = false; if (!_h.watchAll) _skipRest = true; }   // the recap is always shown before a move
+			_fast = !_watch;
+			_fe.setTurbo(_fast);
+			if (_h.mute) _h.mute(_fast);
+			_fe.setInputSource([this](long poll, InputEvent &e, int &mx, int &my) { return source(poll, e, mx, my); });
+			return;
+		}
+		_winAnswered = false; _winWait = 0;
+		if ((int)seat == _my) _skipRest = false;   // my own turn: the next round's moves are shown again (not while waiting for an opponent's move: "Skip to my turn" still holds for it)
+		if ((int)seat == _my && loadPartial()) {
+			_mode = Resume;
+			_watch = false; _realtime = false; _liveWatch = false;
+			_px = 160; _py = 100;
+			_fast = true;
+			_fe.setTurbo(true);
+			if (_h.mute) _h.mute(true);
+			_fe.setInputSource([this](long poll, InputEvent &e, int &mx, int &my) { return source(poll, e, mx, my); });
+			LOGI("online %d: resuming your unfinished turn (segment %zu): %zu events up to poll %ld", _gid, _seg + 1, _resume.ev.size(), _resumeUpto);
+			return;
+		}
+		if ((int)seat == _my) {
+			_mode = Live;
+			_fe.setInputSource(nullptr);
+			_fe.setTurbo(false);
+			if (_h.mute) _h.mute(false);
+			_fe.flushInput();
+			_fe.warpMouse(_px, _py);
+			_liveSeg = Seg();
+			startOut();
+			LOGI("online %d: your turn (segment %zu)", _gid, _seg + 1);
+			return;
+		}
+		if (_h.live) {   // follow the turn as it is played
+			_mode = Replay; _watch = true; _realtime = true; _liveWatch = true; _fast = false;
+			Seg ph; ph.end = 1L << 40;
+			_hist.push_back(ph);
+			_fe.setTurbo(false);
+			if (_h.mute) _h.mute(false);
+			_fe.setInputSource([this](long poll, InputEvent &e, int &mx, int &my) { return source(poll, e, mx, my); });
+			startIn();
+			LOGI("online %d: following %s live (segment %zu)", _gid, _names[seat].c_str(), _seg + 1);
+			return;
+		}
+		_mode = Wait;
+		_fe.setInputSource(nullptr);
+		_fe.setTurbo(false);
+		if (_h.mute) _h.mute(false);
+		waitForTurns();
+		enterMode();   // the turn is on the server now: replay it (the unseen run-up already ran)
+	}
+
+	void waitForTurns() {
+		std::string who = _names[_seg % _names.size()];
+		std::string line = "Waiting for " + who + " ...";
+		uint64_t last = 0;
+		bool leave = false;
+		// The game's clock stands still here, so the music would hang on its last notes: silent until play resumes.
+		if (_h.mute) _h.mute(true);
+		_fe.menu("TAKE-A-TURN", [&](std::vector<MenuRow> &rows) {
+			_fe.compactMenu(true);
+			rows.clear();
+			rows.push_back({line, "", false});
+			rows.push_back({"You can close the game and come back later: it waits for your turn.", "", false});
+			rows.push_back({"Leave game", "", true});
+		}, [&](int row, int) { leave = row == 2; return true; },
+		[&]() -> int {
+			uint64_t now = SDL_GetTicks64();
+			if (now - last < 3000) return 0;
+			last = now;
+			if (!fetch()) { line = "No connection: still trying ..."; return 1; }
+			if (_hist.size() > _seg) return 2;
+			line = "Waiting for " + who + " ...";
+			return 1;
+		});
+		if (_h.mute) _h.mute(false);
+		if (_hist.size() <= _seg) { (void)leave; throw OnlineLeave(); }
+	}
+
+	// While watching, only the stretches around the player's actions play at normal speed; idle time is skipped.
+	void pace(const Seg &s, long poll) {
+		const long kAfter = 90, kBefore = 20;   // game ticks (60 per second) kept after an action and before the next one
+		long prev = -1000000, next = 1000000;
+		if (_ei > 0) prev = s.ev[_ei - 1].poll;
+		if (_ei < s.ev.size()) next = s.ev[_ei].poll;
+		bool fast = !(poll - prev <= kAfter || next - poll <= kBefore);
+		// Dialogue is never cut off: stay at normal speed (sound on) while a voice line plays, and while a text box is open
+		// (that one for at most about six seconds, since the player may have sat on it far longer).
+		bool box = !_vm->global(506).isZero();
+		if (!box) _boxSince = -1; else if (_boxSince < 0) _boxSince = poll;
+		if ((_h.speaking && _h.speaking()) || (box && poll - _boxSince < 360)) { if (fast) _held++; fast = false; }
+		if (_ei >= s.ev.size() && !s.ev.empty()) fast = false;   // after the last action: the week's end and recap play in full
+		if (ceremony(poll)) fast = false;
+		if (_skip) fast = true;
+		if (fast != _fast) { _fast = fast; _fe.setTurbo(fast); if (_h.mute) _h.mute(fast); }
+	}
+
+	bool source(long poll, InputEvent &e, int &mx, int &my) {
+		Seg &s = _mode == Resume ? _resume : _hist[_seg];
+		if (_mode == Resume) {}
+		else if (_watch && !_realtime) pace(s, poll);
+		else if (!_watch) setFast(!ceremony(poll));
+		while (_mi < s.mv.size() && s.mv[_mi].poll <= poll) { _px = s.mv[_mi].x; _py = s.mv[_mi].y; _mi++; }
+		mx = _px; my = _py;
+		if (getenv("JREPLAYLOG") && poll % 300 == 0) LOGI("replay seg %zu poll %ld: event %zu/%zu at %ld, end %ld, fast %d, speaking %d, box %d", _seg + 1, poll, _ei, s.ev.size(), _ei < s.ev.size() ? s.ev[_ei].poll : -1L, s.end, (int)_fast, _h.speaking ? (int)_h.speaking() : -1, (int)!_vm->global(506).isZero());
+		if (_ei < s.ev.size() && s.ev[_ei].poll == poll) {
+			const Ev &v = s.ev[_ei++];
+			e.type = v.type; e.message = v.msg; e.modifiers = v.mods; e.x = v.x; e.y = v.y;
+			return true;
+		}
+		return false;
+	}
+
+	void tap(long poll, const InputEvent *e, int mx, int my) {
+		if (_mode != Live) return;
+		if (e) _liveSeg.ev.push_back({poll, e->type, e->message, e->modifiers, e->x, e->y});
+		if (mx != _px || my != _py) { _liveSeg.mv.push_back({poll, mx, my}); _px = mx; _py = my; }
+	}
+
+	// The name of the dialog on screen ("select3" = goal setting), or empty.
+	std::string dialogName() {
+		Value d = _vm->global(502);
+		if (d.isZero()) return std::string();
+		Obj *o = _vm->objectAt(d);
+		return o && o->props.size() > 3 ? _vm->readString(o->props[3]) : std::string();
+	}
+
+	// ---------- the unseen run-up to each goal screen ----------
+	// The lobby already fixed who plays and as whom, so the title, player-count and character screens are not part of
+	// the game's record at all. Every client runs them itself before each setup turn (turbo, no drawing or sound, real
+	// input ignored); they are deterministic, so all clients arrive at the same goal screen, and the turn log starts there.
+	void startPre() {
+		_mode = Pre;
+		_auto.clear();
+		_apx = 160; _apy = 100;
+		_autoNext = 0;
+		_preStart = _fe.polls();
+		_sawDialog = _seg > 0;
+		_fe.setInputSource([this](long, InputEvent &e, int &mx, int &my) {
+			mx = _apx; my = _apy;
+			if (_auto.empty()) return false;
+			e = _auto.front();
+			_auto.erase(_auto.begin());
+			return true;
+		});
+		_fe.setTurbo(true);
+		if (_h.mute) _h.mute(true);
+	}
+
+	void click(int x, int y) {
+		_apx = x; _apy = y;
+		InputEvent e;
+		e.type = 1; e.x = x; e.y = y;
+		_auto.push_back(e);
+		e.type = 2;
+		_auto.push_back(e);
+	}
+
+	void prePoll(long poll) {
+		std::string name = dialogName();
+		if (name == "select3") {   // at goal selection: from here on it is a recorded turn
+			LOGI("online %d: setup %zu: unseen steps done (%ld polls)", _gid, _seg + 1, poll - _preStart);
+			_fe.setInputSource(nullptr);
+			_fe.setTurbo(false);
+			if (_h.mute) _h.mute(false);
+			_fe.flushInput();
+			_inGoals = true;
+			enterMode();
+			return;
+		}
+		if (poll > _preStart + 4000) fail("The game setup did not start correctly.");
+		if (!_auto.empty() || poll < _autoNext) return;
+		int n = (int)_names.size();
+		if (name.rfind("select", 0) != 0) {   // not a setup screen yet: the opening credits are running, and a click skips them
+			if (!_sawDialog) { click(160, 100); _autoNext = poll + 90; }
+			return;
+		}
+		_sawDialog = true;
+		if (name == "select1") click(160, 70);                              // Play Game
+		else if (name == "select1b") click(101 + 40 * (n - 1), 111);       // number of players
+		else if (name == "select2") {                                        // this player's character
+			int p = _vm->global(507).s();
+			if (p < 0 || p >= n) return;
+			click(95 + 46 * (_h.avatars[p] & 3), 160);
+		}
+		else return;
+		_autoNext = poll + 40;   // give the screen time to react before the next click
+	}
+
+	void hook(long poll) {
+		if (_mode == None) beginSegment();
+		if (_mode == Pre) { prePoll(poll); return; }
+		if (_mode == Replay && _liveWatch) livePull(poll);
+		if (_mode == Live) flushOut(poll);
+		if (_mode == Live && _seg >= _names.size() && !_winAnswered && !_vm->global(506).isZero() && winnerSeat() >= 0) {
+			// The game asks the winner what to do with the remaining players (Continue / Restart / Quit). Online, the game ends
+			// with this turn whatever is chosen, and Restart or Quit would break it: answer Continue. The click is real input,
+			// so it is logged with the turn and replays identically everywhere.
+			if (++_winWait > 40) { _winAnswered = true; _fe.injectClick(108, 108); LOGI("online %d: answered the remaining-players question with Continue", _gid); }
+		}
+		if (_mode == Resume && poll > _resumeUpto) goLive();
+		if (_seg < _names.size()) {   // setup: each seat's turn ends when their goal screen closes
+			bool goals = dialogName() == "select3";
+			if (_inGoals && !goals) { _inGoals = false; endSegment(poll); return; }
+			if (goals) _inGoals = true;
+		} else {
+			Value a = _vm->global(302);
+			if (!a.isZero()) {
+				if (_cur.isZero()) _cur = a;
+				else if (a != _cur) { _cur = a; endSegment(poll); return; }
+			}
+		}
+		if (_mode == Replay && _seg < _hist.size() && poll > _hist[_seg].end + 1200)
+			fail("The replay of a turn went out of step with the saved game.");
+	}
+
+	void endSegment(long poll) {
+		if (_mode == Replay && _liveWatch) waitFinished();
+		if (_mode == Live) stopOut();
+		std::string h = digest();
+		if (_mode == Replay) {
+			Seg &s = _hist[_seg];
+			if (_watch) LOGI("online %d: replay of turn %zu kept %ld polls at normal speed for dialogue", _gid, _seg + 1, _held);
+			_held = 0;
+			if (poll != s.end || h != s.hash) {
+				LOGW("online %d: turn %zu replay mismatch: ended at poll %ld (log %ld), state %s (log %s)", _gid, _seg + 1, poll, s.end, h.c_str(), s.hash.c_str());
+				fail("A turn did not replay the same way here as it was played (different game files?).");
+			}
+		} else if (_mode == Live) {
+			_liveSeg.end = poll;
+			_liveSeg.hash = h;
+			upload(poll, h, winnerSeat() >= 0);
+			_hist.push_back(_liveSeg);
+		}
+		_seg++;
+		if (getenv("JONES_TEST_WIN") && _seg == _names.size() + std::max(1, atoi(getenv("JONES_TEST_WIN"))) - 1) {   // test rig (same value on every client): seat 0 has every goal met from play turn n on (1 = from the start)
+			try { Value p = _vm->send(_vm->exportOf(1, 2), "at", {I(0)}); for (const char *g : {"monGoal", "hapGoal", "eduGoal", "carGoal"}) _vm->send(p, g, {I(0)}); } catch (const VmError &) {}
+		}
+		int w = _seg > _names.size() ? winnerSeat() : -1;   // the winner's turn was the last one: the game is over
+		if (w >= 0) {
+			LOGI("online %d: game over after turn %zu, winner seat %d", _gid, _seg, w);
+			if (_h.notice) _h.notice("GAME OVER\n" + _names[w] + " reached all four goals and wins!");
+			throw OnlineLeave();
+		}
+		if (_seg == _names.size()) _cur = _vm->global(302);   // play starts: follow the active player from here
+		beginSegment();
+	}
+};
+
+} // namespace jones

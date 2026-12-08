@@ -1,0 +1,42 @@
+# original game assets (copyrighted, user-supplied)
+jonescd/
+*.exe
+*.dll
+*.drv
+
+# build output
+build/
+node_modules/
+jonesfloppy/
+scummvm/
+engine/build/
+re/**/*.exe
+cdimage/
+
+# reverse-engineering output derived from game executables (never commit)
+re/
+cdimage/
+*.sf2
+*.bin
+*.cue
+
+# local scratch / runtime
+*.log
+engine/*.png
+__pycache__/
+recordings/
+saves/
+jones.cfg
+RESUME.md
+*.db
+*.sav
+
+# multiplayer server address (kept out of git)
+engine/server.url
+engine/release-out/
+engine/build-win/
+engine/build-b/
+engine/release.conf
+
+# Sierra dialogue made from the CD speech (never commit)
+captions.txt
