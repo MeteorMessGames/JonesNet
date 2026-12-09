@@ -14,6 +14,7 @@
 #include "log.h"
 #include <SDL.h>
 #include <atomic>
+#include <cstdlib>
 #include <chrono>
 #include <deque>
 #include <functional>
@@ -86,6 +87,12 @@ public:
 		}
 	}
 	int seat() const { return _my; }
+	// For the test control channel's "status": where the online timeline is.
+	std::string ctlStatus() {
+		static const char *names[] = {"none", "setup", "replay", "live", "waiting", "resume"};
+		return "online=" + std::to_string(_gid) + " mode=" + names[_mode] + " turn=" + std::to_string(_seg + 1) + " turns=" + std::to_string(_hist.size()) +
+		       " seat=" + std::to_string(_my) + " turnseat=" + std::to_string(_names.empty() ? 0 : (int)(_seg % _names.size()));
+	}
 	// Tab while watching a move: play the rest of it at full speed.
 	void skip() { if (_mode == Replay && _watch && !_liveWatch) { _skip = true; _fast = true; _fe.setTurbo(true); if (_h.mute) _h.mute(true); } }
 
@@ -363,8 +370,19 @@ private:
 	int _apx = 160, _apy = 100;   // pointer while the unseen steps run
 	std::vector<InputEvent> _auto;
 
+	// Release check (tools/replay-check.sh): replay every turn on the server unseen, then stop with an exit status:
+	// 0 when this client reaches its own turn with every turn matching, 1 when a turn fails to replay.
+	static bool verifyRun() { return getenv("JONES_VERIFY_REPLAY") != nullptr; }
+	[[noreturn]] void verifyExit(int code, const std::string &m) {
+		LOGI("online %d: replay check: %s", _gid, m.c_str());
+		printf("replay check: %s\n", m.c_str());
+		fflush(stdout);
+		std::_Exit(code);
+	}
+
 	[[noreturn]] void fail(const std::string &m) {
 		LOGW("online %d: %s", _gid, m.c_str());
+		if (verifyRun()) verifyExit(1, "FAILED at turn " + std::to_string(_seg + 1) + ": " + m);
 		if (_h.notice) _h.notice(m);
 		throw OnlineLeave();
 	}
@@ -403,7 +421,8 @@ private:
 		std::string o;
 		putVar(o, s.ev.size());
 		long prev = start;
-		for (auto &e : s.ev) { putVar(o, (unsigned long)(e.poll - prev)); prev = e.poll; o += (char)e.type; putVar(o, e.msg); o += (char)e.mods; putVar(o, e.x); putVar(o, e.y); }
+		for (auto &e : s.ev) { putVar(o, (unsigned long)(e.poll - prev)); prev = e.poll; if (e.type < 255) o += (char)e.type; else { o += (char)255; putVar(o, (unsigned long)e.type); }   // 255: the joystick's 0x100/0x200 follow in full (rules 4)
+			putVar(o, e.msg); o += (char)e.mods; putVar(o, e.x); putVar(o, e.y); }
 		putVar(o, s.mv.size());
 		prev = start;
 		int lx = 0, ly = 0;
@@ -421,6 +440,7 @@ private:
 			prev += (long)v; e.poll = prev;
 			if (p >= b.size()) return false;
 			e.type = (unsigned char)b[p++];
+			if (e.type == 255) { if (!getVar(b, p, v)) return false; e.type = (int)v; }
 			if (!getVar(b, p, v)) return false; e.msg = (int)v;
 			if (p >= b.size()) return false;
 			e.mods = (unsigned char)b[p++];
@@ -616,6 +636,7 @@ private:
 			if (_skipRest && !_h.watchAll) _watch = false;   // "Skip to my turn" was chosen for the moves since my last turn
 			_watchTotal = 0; _watchIdx = 0;   // this move's place among the ones being shown: "1 of 2"
 			if (_watch) for (size_t k = std::max(_names.size(), (_h.watchAll || !had) ? _names.size() : lastMine + 1); k < _hist.size(); k++) { _watchTotal++; if (k <= _seg) _watchIdx++; }
+			if (verifyRun()) _watch = false;
 			if (_seg < _names.size()) _watch = false;   // goal setting: never replay the choosing, the chosen levels are shown on your own goal screen
 			if (_watch && _seg >= _names.size() && recap(seat) == false) { _watch = false; if (!_h.watchAll) _skipRest = true; }   // the recap is always shown before a move
 			_fast = !_watch;
@@ -625,6 +646,10 @@ private:
 			return;
 		}
 		_winAnswered = false; _winWait = 0;
+		if (verifyRun()) {
+			if ((int)seat == _my) verifyExit(0, "ok, " + std::to_string(_hist.size()) + " turns replayed exactly");
+			verifyExit(1, "FAILED: every turn replayed, but turn " + std::to_string(_seg + 1) + " is not this seat's");
+		}
 		if ((int)seat == _my) _skipRest = false;   // my own turn: the next round's moves are shown again (not while waiting for an opponent's move: "Skip to my turn" still holds for it)
 		if ((int)seat == _my && loadPartial()) {
 			_mode = Resume;
@@ -651,7 +676,7 @@ private:
 		}
 		if (_h.live) {   // follow the turn as it is played
 			_mode = Replay; _watch = true; _realtime = true; _liveWatch = true; _fast = false;
-			Seg ph; ph.end = 1L << 40;
+			Seg ph; ph.end = 1000000000L;   // "no end yet": fits a 32-bit long (Windows) with room for the +1200 checks below
 			_hist.push_back(ph);
 			_fe.setTurbo(false);
 			if (_h.mute) _h.mute(false);

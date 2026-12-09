@@ -75,6 +75,7 @@ public:
 	bool menuBar = true;                                // the game's own top menu bar (Esc / click at the top / F-key shortcuts); off in online games, whose input log can't contain a modal menu
 	std::function<void(int)> barAction;                 // online games: the bar is drawn from real input only and its choices run host screens (code in, nothing goes to the game)
 	std::function<bool()> barAllowed;                  // ... and only while it is your own live turn
+	std::function<void(bool)> soundHold;                // the game's clock stands still on a host screen: fade the sound out (true) and back in (false)
 	std::function<void()> hostMenu;                     // adds a "Settings" menu to the bar that opens the host's settings
 	std::function<bool()> needsRedraw;                  // polled from GetEvent: true when something drawn by toast changed on a still screen
 	std::function<void(uint8_t *frame)> toast;          // drawn after overlay: short notices (chat) over the presented frame
@@ -110,10 +111,10 @@ public:
 	std::string text(int res, int index);   // string `index` of a text resource
 	int textWidth(const std::string &s, int font);
 	std::vector<std::string> wrapText(const std::string &s, int maxw, int font);
-	void drawChar(const Font &f, int c, int x, int y, int color);
+	void drawChar(const Font &f, int c, int x, int y, int color, bool grey = false);   // grey: dithered, as a disabled item (scidhv 2439:132e)
 	std::vector<Port> ports{Port{{0, 0, kScreenW, kScreenH}, 0, 0, 0, 255, 0, 0, 0}};
 	int curPort = 0;
-	struct Saved { Rect r; std::vector<uint8_t> scr, bgv, pr, bpr, bct; };
+	struct Saved { Rect r; int mask = 7; std::vector<uint8_t> scr, bgv, pr, bpr, bct; };   // mask: maps restored (1 visual, 2 priority, 4 control)
 	std::map<int, Saved> saved;
 	int nextSaved = 1;
 	bool drawPic(int n);

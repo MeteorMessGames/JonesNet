@@ -29,6 +29,7 @@ saves/
 jones.cfg
 RESUME.md
 *.db
+!server/golden/*.db
 *.sav
 
 # multiplayer server address (kept out of git)

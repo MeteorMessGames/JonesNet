@@ -24,8 +24,10 @@ NOTES=../release-notes/$VERSION.txt
 echo "== release $VERSION (build $BUILD, replay rules $REV)"
 
 echo "== checks"
-(cd ../server && python3 -m unittest tests.test_server 2>&1 | tail -1)
-cmake --build build -j8 >/dev/null
+T=$(cd ../server && python3 -m unittest tests.test_server 2>&1) && echo "$T" | grep -E "^(Ran|OK)" | tr '\n' ' ' && echo || { echo "$T" | tail -20; echo "server tests failed: not releasing"; exit 1; }
+cmake --build build -j8 >/dev/null || { echo "build failed: not releasing"; exit 1; }
+echo "== replay check (online games kept in ../server/golden)"
+tools/replay-check.sh build/jones || { echo "a kept online game no longer replays the same way: not releasing"; exit 1; }
 
 echo "== Windows build"
 OUT=build-win tools/build-win.sh >/dev/null

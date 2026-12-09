@@ -14,6 +14,7 @@
 //   stub               list kernels that were stubbed so far
 //   quit
 // A line "ready" is printed whenever the game is waiting for the next command.
+#include "version.h"
 #include "audio.h"
 #include "captions.h"
 #include "graphics.h"
@@ -27,6 +28,7 @@
 #include <deque>
 #include <fstream>
 #include <iostream>
+#include <array>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -72,13 +74,17 @@ struct Rig : Frontend {
 	std::map<long, std::function<void()>> actions;       // run at an exact poll (e.g. the end-of-recording snapshot request)
 	std::map<long, std::pair<int, int>> mouseSchedule;   // pointer positions from a recording's mouse.txt
 	bool recording = false;
+	std::vector<std::array<long, 3>> mouseLog;   // while recording: the pointer at the start of each poll where it changed
+	int loggedX = -1, loggedY = -1;
+	bool trackedReplay = false;   // the replay came with a mouse.txt
 	bool pollEvent(InputEvent &e) override {
 		polls++;
 		{ auto a = actions.find(polls); if (a != actions.end()) { auto f = a->second; actions.erase(a); f(); } }
 		{ auto m = mouseSchedule.find(polls); if (m != mouseSchedule.end()) { mx = m->second.first; my = m->second.second; mouseSchedule.erase(m); } }
+		if (recording && (mx != loggedX || my != loggedY)) { mouseLog.push_back({polls, mx, my}); loggedX = mx; loggedY = my; }
 		for (;;) {
 			auto sc = schedule.find(polls);
-			if (sc != schedule.end()) { e = sc->second; schedule.erase(sc); mx = e.x; my = e.y; return true; }
+			if (sc != schedule.end()) { e = sc->second; schedule.erase(sc); if (!trackedReplay) { mx = e.x; my = e.y; } return true; }   // with a pointer track the track decides: an event's x,y can predate a warp by the game
 			if (!events.empty()) { e = events.front(); events.pop_front(); if (e.type != 0 && recording) inputLog.push_back({polls, e}); return e.type != 0; }
 			if (runLeft > 0) { runLeft--; return false; }
 			printf("ready\n"); fflush(stdout);
@@ -131,6 +137,7 @@ int main(int argc, char **argv) {
 		gfx->setFrontend(&rig);
 		vm = std::make_unique<Vm>(rm);
 		vm->setStubMissing(true);
+		vm->compatRev = getenv("JONES_RULES") ? atoi(getenv("JONES_RULES")) : JONES_REPLAY_REV;   // the newest replay rules, as a local game; JONES_RULES=n for an older online game's
 		vm->boot();
 		registerKernels(*vm);
 		registerGraphicsKernels(*vm, *gfx);
@@ -153,6 +160,12 @@ int main(int argc, char **argv) {
 			rig.idle(2);
 			rig.push(1, 0, r == "r" ? 3 : r == "m" ? 4 : 0); rig.idle(2);
 			rig.push(2, 0, r == "r" ? 3 : r == "m" ? 4 : 0); rig.idle(4);
+		}
+		else if (cmd == "joy") {   // joy dir <0-8> | joy press <1|2>: gamepad events as joystick.drv sends them
+			std::string what; int n = 0; in >> what >> n;
+			if (what == "dir") rig.push(0x40, n);
+			else { rig.push(0x100, 0, n == 2 ? 3 : 0); rig.push(0x200, 0, n == 2 ? 3 : 0); }
+			rig.idle(2);
 		}
 		else if (cmd == "key") { int k = 0; in >> k; rig.push(4, k); rig.push(8, k); rig.idle(2); }
 		else if (cmd == "type") {
@@ -216,11 +229,18 @@ int main(int argc, char **argv) {
 				printf("  [%zu] %-14s %s\n", i, nm.c_str(), vm->describe(o->props[i]).c_str());
 			}
 		}
-		else if (cmd == "send") {   // send g<N> <selector> [value...]  -- debugging: call a method or set a property
+		else if (cmd == "send") {   // send g<N>|<seg>:<off> <selector> [value...]  -- debugging: call a method or set a property
 			std::string o, sel; in >> o >> sel;
-			Value v = vm->global(atoi(o.c_str() + 1));
-			std::vector<Value> args; int x;
-			while (in >> x) args.push_back(I(x));
+			Value v;
+			if (!o.empty() && o[0] == 'g') v = vm->global(atoi(o.c_str() + 1));
+			else { unsigned sg = 0, of = 0; sscanf(o.c_str(), "%x:%x", &sg, &of); v.seg = (uint16_t)sg; v.off = (uint16_t)of; }
+			std::vector<Value> args; std::string t;
+			while (in >> t) {   // an argument: a number, g<N> (a global's value) or <seg>:<off>
+				unsigned sg = 0, of = 0;
+				if (t[0] == 'g') args.push_back(vm->global(atoi(t.c_str() + 1)));
+				else if (t.find(':') != std::string::npos && sscanf(t.c_str(), "%x:%x", &sg, &of) == 2) { Value a; a.seg = (uint16_t)sg; a.off = (uint16_t)of; args.push_back(a); }
+				else args.push_back(I(atoi(t.c_str())));
+			}
 			try { Value r = vm->send(v, sel, args); printf("%s %s -> %d\n", o.c_str(), sel.c_str(), (int)r.s()); }
 			catch (const VmError &e) { printf("error: %s\n", e.what()); }
 		}
@@ -252,7 +272,7 @@ int main(int argc, char **argv) {
 					std::string n = objName(*vm, kv.second.get());
 					std::string l = n;
 					for (char &c : l) c = (char)tolower((unsigned char)c);
-					if (l.find(a) != std::string::npos) printf("script %d  %04x  %s\n", e.number, kv.first, n.c_str());
+					if (l.find(a) != std::string::npos) printf("script %d  %04x:%04x  %s\n", e.number, sc->seg, kv.first, n.c_str());
 				}
 			}
 		}
@@ -304,12 +324,15 @@ int main(int argc, char **argv) {
 			}
 			printf("easetest done\n");
 		}
-		else if (cmd == "record") { rig.recording = true; rig.inputLog.clear(); printf("recording inputs\n"); }
+		else if (cmd == "record") { rig.recording = true; rig.inputLog.clear(); rig.mouseLog.clear(); rig.loggedX = rig.loggedY = -1; printf("recording inputs\n"); }
 		else if (cmd == "dump") {
 			std::string f; in >> f;
 			std::ofstream o(f);
 			for (auto &pe : rig.inputLog) o << pe.first << ' ' << pe.second.type << ' ' << pe.second.message << ' ' << pe.second.modifiers << ' ' << pe.second.x << ' ' << pe.second.y << '\n';
-			printf("dumped %zu inputs\n", rig.inputLog.size());
+			size_t slash = f.rfind('/');
+			std::ofstream mo((slash == std::string::npos ? std::string() : f.substr(0, slash + 1)) + "mouse.txt");   // the pointer track, which replay reads back
+			for (auto &m : rig.mouseLog) mo << m[0] << ' ' << m[1] << ' ' << m[2] << '\n';
+			printf("dumped %zu inputs and %zu pointer moves\n", rig.inputLog.size(), rig.mouseLog.size());
 		}
 		else if (cmd == "replay") {
 			std::string f; in >> f;
@@ -320,6 +343,7 @@ int main(int argc, char **argv) {
 			std::ifstream mi((slash == std::string::npos ? std::string() : f.substr(0, slash + 1)) + "mouse.txt");   // a recording's pointer track
 			long mp; int mxx, myy, mcnt = 0;
 			while (mi >> mp >> mxx >> myy) { rig.mouseSchedule[mp] = {mxx, myy}; mcnt++; }
+			rig.trackedReplay = mcnt > 0;
 			{   // a recording's info.txt says at which poll the end snapshot was requested
 				std::ifstream info((slash == std::string::npos ? std::string() : f.substr(0, slash + 1)) + "info.txt");
 				std::string line;

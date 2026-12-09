@@ -261,6 +261,7 @@ int main(int argc, char **argv) {
 	Recorder recorder(fe);
 #endif
 	if (!fe.init(cfg.scale)) { LOGE("could not open the window"); return 1; }
+	if (const char *c = getenv("JONES_CTL")) fe.ctlOpen(c);   // test control channel (tools/jctl.sh)
 	SDL_CreateThread(watchdog, "watchdog", nullptr);
 	fe.setScale(cfg.dscale);
 	fe.setSquare(cfg.square);
@@ -281,6 +282,19 @@ int main(int argc, char **argv) {
 			else fprintf(stderr, "Could not download the soundfont; using FM music instead. Put any GM .sf2 next to the program to enable MT-32/GM.\n");
 		}
 		fe.setGameStyle(loadSkin(rm, fe));   // every menu and prompt is drawn like the game's own dialogs when its art loads
+		if (const char *t = getenv("JONES_TEST_RECONNECT")) {   // test: the reconnect screen with sample text (wait | bot | over)
+			const std::string kind = t;
+			const uint64_t shown = SDL_GetTicks64();
+			int r = fe.reconnectScreen([&](SdlFrontend::ReconnectState &st) {
+				int left = std::max(0, 42 - (int)((SDL_GetTicks64() - shown) / 1000));
+				st.glass1 = "SIGNAL"; st.glass2 = "LOST";
+				st.line = "YOUR LIVE GAME WITH SEAT1 AND SEAT3 IS STILL ON";
+				if (kind == "over") { st.glass1 = "GAME"; st.glass2 = "OVER"; st.line = "YOUR LIVE GAME WITH SEAT1 AND SEAT3 HAS ENDED"; st.sub = "SEAT1 REACHED ALL FOUR GOALS"; st.buttons = {"CONTINUE"}; return; }
+				st.sub = kind == "bot" ? "A BOT HAS BEEN PLAYING FOR YOU SINCE WEEK 3" : "YOUR PLACE IS HELD FOR " + std::to_string(left) + " MORE SECONDS";
+				st.buttons = {"RECONNECT", "NOT NOW"};
+			});
+			LOGI("test reconnect screen: button %d", r);
+		}
 		if (!startScreensDone) {   // once per run, before the game: What's new after an update, else the offer of a newer version
 			startScreensDone = true;
 			if (updatedFrom || (hadConfig && cfg.lastSeen < JONES_BUILD)) {
@@ -342,6 +356,9 @@ int main(int argc, char **argv) {
 		std::function<void(int)> restartKeepingGame;   // rebuild for an asset change, saving the game first (set below)
 		fe.setHotkeyHandler([&](int k) {
 			LOGI("hotkey F%d", k);
+			// Screens shown over the game stop its clock: fade the sound out while they are up instead of holding a note.
+			struct SoundHold { SoundSystem &s; bool on; SoundHold(SoundSystem &s, bool on) : s(s), on(on) { if (on) s.hostPause(true); } ~SoundHold() { if (on) s.hostPause(false); } };
+			SoundHold hold(snd, k != 4);   // F4 (skip a replayed move) shows nothing
 			log::setContext("host menu / hotkey F" + std::to_string(k));
 			if (k == 1) { if (turnPlay) turnPlay->showStats(); return; }
 			if (k == 4) { if (turnPlay) turnPlay->skip(); return; }
@@ -519,6 +536,17 @@ int main(int argc, char **argv) {
 
 		// Everything game-related is rebuilt when a saved game is restored (the VM cannot resume a half-run call chain).
 		std::unique_ptr<Vm> vm;
+		fe.setCtlStatus([&]() {   // test control channel: the game's state in one line (globals only: no calls into the game)
+			std::string st = "game=" + std::string(vm ? "1" : "0");
+			if (vm) {
+				std::string dialog = "-";
+				if (Obj *o = vm->global(502).isZero() ? nullptr : vm->objectAt(vm->global(502))) if (o->props.size() > 3) dialog = vm->readString(o->props[3]);
+				st += " week=" + std::to_string(vm->global(372).s()) + " dialog=" + dialog + " setupseat=" + std::to_string(vm->global(507).s()) +
+				      " player=" + (vm->global(302).isZero() ? std::string("none") : std::to_string(vm->global(302).seg) + ":" + std::to_string(vm->global(302).off));
+			}
+			if (turnPlay) st += " " + turnPlay->ctlStatus();
+			return st;
+		});
 		// An asset change rebuilds everything. A local game under way is saved first, at the next point a save can be
 		// taken (the top of the game loop, as the weekly autosave), and the rebuilt game goes on from it.
 		restartKeepingGame = [&](int logicBefore) {
@@ -544,6 +572,7 @@ int main(int argc, char **argv) {
 			fe.gameMenu(true);                         // local games: the F-keys and Ctrl shortcuts belong to the game's own menu bar (Esc stays the host's settings menu)
 			vm = std::make_unique<Vm>(rm);
 			vm->compatRev = JONES_REPLAY_REV;   // local games: the newest rules (online games set their own below)
+			fe.joystick(true);
 			vm->setStubMissing(true);   // until every kernel exists, unimplemented ones are no-ops
 			vm->boot();
 			registerKernels(*vm);
@@ -585,7 +614,8 @@ int main(int argc, char **argv) {
 						int mySeat = g.json["my_seat"].num(-1);
 						const int rev = g.json["replay_rev"].num(1);
 						if (rev > JONES_REPLAY_REV) { showNotice(fe, "ONLINE", "This game was started with a newer version of Jones.\nUpdate (Esc > Updates) to play it."); onlineGid = 0; run = true; continue; }
-						vm->compatRev = rev;   // the game keeps the rules it was started with
+						vm->compatRev = getenv("JONES_VERIFY_REPLAY") && getenv("JONES_FORCE_RULES") ? atoi(getenv("JONES_FORCE_RULES")) : rev;   // the game keeps the rules it was started with (replay check only: JONES_FORCE_RULES tries other rules on it)
+						fe.joystick(rev >= 4);   // gamepad events are logged with a type older clients cannot read
 						LOGI("online %d: replay rules %d (this build knows up to %d)", gid, rev, JONES_REPLAY_REV);
 						if (g.json["mode"].str() == "live") online.net.handshake(gid);   // a fresh play token for this session (the lobby may have been skipped)
 						if (mySeat < 0 || (g.json["status"].str() != "active" && g.json["status"].str() != "done")) { showNotice(fe, "ONLINE", "This game cannot be played from here yet."); onlineGid = 0; run = true; continue; }
@@ -635,6 +665,7 @@ int main(int argc, char **argv) {
 						fe.chatKeys(true);   // Enter writes a chat message, F2 shows the log
 						fe.gameMenu(false);   // online: the input log cannot hold a modal menu; Esc and the F-keys stay the host's
 						gfx->barAllowed = [&]() { return turnPlay && turnPlay->live(); };
+						gfx->soundHold = [&](bool on) { snd.hostPause(on); };
 						gfx->barAction = [&](int code) {   // the game's menu bar, online: only host screens, never anything the input log would have to hold
 							if (code == 257) showNotice(fe, "ABOUT", "Jones in the Fast Lane\nan SCI interpreter port with online play");
 							else if (code == 258) showNotice(fe, "HELP", "Enter: write a chat message\nF2: chat log   F1: goals and stats   Tab: skip the move being watched\nMiddle mouse: goals and stats\nEsc: settings   top edge: this menu bar");
@@ -696,6 +727,7 @@ int main(int argc, char **argv) {
 		chat.reset();
 		fe.captureF1(false);
 		fe.setHotkeyHandler(nullptr);
+		fe.setCtlStatus(nullptr);
 		fe.setTickHook(nullptr);
 #ifdef JONES_TEST_BUILD
 		recorder.interrupt();

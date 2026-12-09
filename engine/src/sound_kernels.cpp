@@ -76,12 +76,14 @@ void registerSoundKernels(Vm &vm, SoundSystem &snd) {
 	});
 
 	// Digital speech (audio001.002) and lip-sync cues (sync resources).
-	vm.setKernel("DoAudio", [S](Vm &, int argc, Value *a) -> Value {
+	vm.setKernel("DoAudio", [S](Vm &v, int argc, Value *a) -> Value {
 		if (argc < 1) return Value();
 		switch (a[0].s()) {
 		case 1: case 2: {   // preload / play
 			if (argc < 2) return I(0);
-			return I(S->speechPlay(a[1].s() & 0xffff));
+			const int n = a[1].s() & 0xffff;
+			if (v.compatRev < 4) return I(S->speechPlay(n));   // before rules 4 both started the clip
+			return I(a[0].s() == 1 ? S->speechPreload(n) : S->speechStart(n));
 		}
 		case 3: S->speechStop(); return Value();
 		case 4: S->speechPause(true); return Value();

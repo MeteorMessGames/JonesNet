@@ -3,10 +3,14 @@
 #include "graphics.h"
 #include <functional>
 #include <string>
+#include <vector>
 
 struct SDL_Window;
 struct SDL_Renderer;
 struct SDL_Texture;
+struct _SDL_GameController;
+struct _SDL_Joystick;
+union SDL_Event;
 
 namespace jones {
 
@@ -77,6 +81,11 @@ public:
 	// true when the work is done. With cancellable, Esc or the Cancel button returns false.
 	struct ComputerState { std::string glass, line, sub; int pct = -1; };
 	bool computerScreen(const std::function<bool(ComputerState &)> &step, bool cancellable);
+	// After a live game was left by a lost connection: the store's computer with two words on its glass, two lines of
+	// news under it and a row of buttons. refresh() fills them in at the start and every few seconds. Returns the
+	// chosen button (Enter / gamepad A / click), or the last one for Esc / gamepad B.
+	struct ReconnectState { std::string glass1, glass2, line, sub; std::vector<std::string> buttons; };
+	int reconnectScreen(const std::function<void(ReconnectState &)> &refresh);
 	// What's new: the release notes as a newspaper page. editions[0] is the new version; the rest are listed below it.
 	struct Edition { std::string version, date; std::vector<std::string> items; };
 	void newspaper(const std::vector<Edition> &editions);
@@ -85,6 +94,7 @@ public:
 	// Local games use the game's own menu bar: Esc and the F-keys go to the game. Online games keep the host's keys.
 	void gameMenu(bool on) { _gameMenu = on; }
 	void setPromptLog(std::function<std::vector<std::string>()> f) { _promptLog = std::move(f); }   // lines shown above the typing box of the next prompt (the chat log), refreshed every frame
+	void joystick(bool on) { _joyOn = on; }   // gamepad events for the game (replay rules 4; older online games get none)
 	void chatKeys(bool on) { _chatKeys = on; }   // online games: Enter opens the chat box (hotkey 2), F2 the chat log (hotkey 3)
 	void escToGame(bool on) override { _escGame = on; }
 	bool pollRaw(InputEvent &out) override { pump(); if (_queue.empty()) return false; out = _queue.front(); _queue.erase(_queue.begin()); return true; }
@@ -115,7 +125,20 @@ public:
 	void toggleFullscreen();
 	bool quitRequested() const { return _quit; }
 
+	// Test control channel (JONES_CTL=<path>, Linux): commands are read from the FIFO <path>, one per line, at every
+	// event loop (game, menus, prompts); each command's output goes to <path>.out followed by "done <n>". See sdl_ctl.cpp
+	// and tools/jctl.sh. Status text (online state, dialog, week...) comes from the function given here.
+	void ctlOpen(const std::string &path);
+	void setCtlStatus(std::function<std::string()> f) { _ctlStatus = std::move(f); }
+
 private:
+	void ctlPoll();
+	std::string ctlRun(const std::string &line);
+	int _ctlFd = -1;
+	long _ctlCount = 0;
+	std::string _ctlBuf, _ctlOut, _ctlMenu, _ctlPick;
+	std::function<std::string()> _ctlStatus;
+	::_SDL_Joystick *_ctlJoy = nullptr;   // virtual gamepad for "pad" commands
 	void toGame(int wx, int wy, int &gx, int &gy) const;
 	void presentCrt();
 	void dirtyFrame();
@@ -128,6 +151,11 @@ private:
 	int _compW = 0, _compH = 0;
 	bool _captureF1 = false, _gameMenu = false, _escGame = false, _chatKeys = false;
 	bool _gameStyle = false, _compact = false;
+	// Gamepad, read as joystick.drv reads a PC joystick: one event per change, buttons before the stick.
+	struct _SDL_GameController *_pad = nullptr;
+	bool _joyOn = true, _joyB1 = false, _joyB2 = false;
+	int _joyDir = 0, _axX = 0, _axY = 0, _dpad = 0;
+	void padEvent(const SDL_Event &ev);
 	SDL_Window *_win = nullptr;
 	SDL_Renderer *_ren = nullptr;
 	SDL_Texture *_tex = nullptr;

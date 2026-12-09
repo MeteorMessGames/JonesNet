@@ -13,6 +13,7 @@ namespace jones {
 SdlFrontend::SdlFrontend() : _rgb((size_t)kScreenW * kScreenH) {}
 
 SdlFrontend::~SdlFrontend() {
+	if (_pad) SDL_GameControllerClose(_pad);
 	if (_board) SDL_DestroyTexture(_board);
 	for (auto &a : _av) if (a) SDL_DestroyTexture(a);
 	if (_crtTex) SDL_DestroyTexture(_crtTex);
@@ -24,6 +25,7 @@ SdlFrontend::~SdlFrontend() {
 
 bool SdlFrontend::init(int scale) {
 	if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) { fprintf(stderr, "SDL: %s\n", SDL_GetError()); return false; }
+	if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) LOGW("no gamepad support: %s", SDL_GetError());   // the game runs without one
 	_win = SDL_CreateWindow("Jones in the Fast Lane", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
 	                        kScreenW * scale, kScreenH * scale * 6 / 5, SDL_WINDOW_RESIZABLE);
 	if (!_win) { fprintf(stderr, "SDL: %s\n", SDL_GetError()); return false; }
@@ -210,7 +212,7 @@ bool SdlFrontend::computerScreen(const std::function<bool(ComputerState &)> &ste
 	for (;;) {
 		SDL_Event ev;
 		bool stop = false;
-		while (SDL_PollEvent(&ev)) {
+		ctlPoll(); while (SDL_PollEvent(&ev)) {
 			if (ev.type == SDL_QUIT) { _quit = true; applyLogicalSize(); throw QuitRequested(); }
 			auto in = [&](int x, int y) { return x >= cancelB.x && x < cancelB.x + cancelB.w && y >= cancelB.y && y < cancelB.y + cancelB.h; };
 			if (ev.type == SDL_MOUSEMOTION) hover = in(ev.motion.x, ev.motion.y);
@@ -263,6 +265,100 @@ bool SdlFrontend::computerScreen(const std::function<bool(ComputerState &)> &ste
 	return result;
 }
 
+int SdlFrontend::reconnectScreen(const std::function<void(ReconnectState &)> &refresh) {
+	const int W = 640, H = 480;
+	int prevW = 0, prevH = 0;
+	SDL_RenderGetLogicalSize(_ren, &prevW, &prevH);
+	SDL_RenderSetLogicalSize(_ren, W, H);
+	SystemCursor cursorShown;
+	const int kPicW = 68, kPicH = 55;   // the original picture: its monitor glass is x 29..47, y 8..22
+	const SDL_Color navy{29, 44, 82, 255}, soft{60, 74, 120, 255}, glow{20, 110, 50, 255}, ink{93, 255, 138, 255};
+	ReconnectState st;
+	refresh(st);
+	uint64_t lastRefresh = SDL_GetTicks64();
+	const uint64_t t0 = lastRefresh;
+	int sel = 0, chosen = -1;
+	std::vector<SDL_Rect> btn;
+	struct CtlMenuGone { std::string &m; std::string before; ~CtlMenuGone() { m = before; } } ctlMenuGone{_ctlMenu, _ctlMenu};
+	while (chosen < 0) {
+		const int nb = (int)st.buttons.size();
+		auto last = [&]() { return std::max(0, nb - 1); };
+		// buttons side by side under the text
+		btn.clear();
+		const int bw = 190, bh = 40, gap = 30;
+		int bx = (W - (nb * bw + (nb - 1) * gap)) / 2;
+		for (int i = 0; i < nb; i++) btn.push_back(SDL_Rect{bx + i * (bw + gap), 404, bw, bh});
+		auto hit = [&](int x, int y) { for (int i = 0; i < nb; i++) if (x >= btn[i].x && x < btn[i].x + btn[i].w && y >= btn[i].y && y < btn[i].y + btn[i].h) return i; return -1; };
+		ctlPoll();
+		{   // control channel: the screen's text and buttons, and a button chosen by "pick"
+			std::string m = "menu " + st.glass1 + " " + st.glass2 + "\n    " + st.line + "\n    " + st.sub + "\n";
+			for (int i = 0; i < nb; i++) m += std::string(i == sel ? "> [" : "  [") + std::to_string(i) + "] " + st.buttons[i] + "\n";
+			_ctlMenu = m;
+			if (!_ctlPick.empty()) {
+				std::string want = _ctlPick; _ctlPick.clear();
+				auto low = [](std::string t) { for (auto &c : t) c = (char)tolower((unsigned char)c); return t; };
+				for (int i = 0; i < nb; i++) if (low(st.buttons[i]).find(low(want)) != std::string::npos || want == std::to_string(i)) { chosen = i; break; }
+			}
+		}
+		SDL_Event ev;
+		while (chosen < 0 && SDL_PollEvent(&ev)) {
+			if (ev.type == SDL_QUIT) { _quit = true; applyLogicalSize(); throw QuitRequested(); }
+			if (ev.type == SDL_MOUSEMOTION) { int h = hit(ev.motion.x, ev.motion.y); if (h >= 0) sel = h; }
+			if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) { int h = hit(ev.button.x, ev.button.y); if (h >= 0) chosen = h; }
+			if (ev.type == SDL_KEYDOWN) {
+				SDL_Keycode k = ev.key.keysym.sym;
+				if (k == SDLK_F11) { toggleFullscreen(); SDL_RenderSetLogicalSize(_ren, W, H); }
+				else if (k == SDLK_ESCAPE) chosen = last();
+				else if (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE) chosen = sel;
+				else if (nb && (k == SDLK_RIGHT || k == SDLK_TAB || k == SDLK_DOWN)) sel = (sel + 1) % nb;
+				else if (nb && (k == SDLK_LEFT || k == SDLK_UP)) sel = (sel + nb - 1) % nb;
+			}
+			if (ev.type == SDL_CONTROLLERDEVICEADDED || ev.type == SDL_CONTROLLERDEVICEREMOVED) padEvent(ev);
+			if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
+				int b = ev.cbutton.button;
+				if (b == SDL_CONTROLLER_BUTTON_A) chosen = sel;
+				else if (b == SDL_CONTROLLER_BUTTON_B) chosen = last();
+				else if (nb && b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) sel = (sel + 1) % nb;
+				else if (nb && b == SDL_CONTROLLER_BUTTON_DPAD_LEFT) sel = (sel + nb - 1) % nb;
+			}
+		}
+		if (chosen >= 0) break;
+		uint64_t now = SDL_GetTicks64();
+		if (now - lastRefresh >= 1000) { lastRefresh = now; refresh(st); if (sel >= (int)st.buttons.size()) sel = 0; continue; }
+		SDL_SetRenderDrawBlendMode(_ren, SDL_BLENDMODE_NONE);
+		fill(_ren, SDL_Rect{0, 0, W, H}, SDL_Color{184, 208, 248, 255});
+		frame(_ren, SDL_Rect{8, 8, W - 16, H - 16}, navy, 3);
+		const int ph = 290, pw = ph * kPicW * 5 / (kPicH * 6);   // game pixels are 1:1.2
+		const int px = (W - pw) / 2, py = 16;
+		if (_computer) { SDL_Rect d{px, py, pw, ph}; SDL_RenderCopy(_ren, _computer, nullptr, &d); }
+		const float sx = (float)pw / kPicW, sy = (float)ph / kPicH;
+		SDL_Rect glass{px + (int)(29 * sx), py + (int)(8 * sy), (int)(19 * sx), (int)(15 * sy)};
+		glass.x += 6; glass.w -= 9;   // the dark of the glass starts right of the picture's x 29: keep the words off the bezel
+		// two words on the glass, as large as both fit, the second one blinking like a terminal prompt
+		size_t longest = std::max<size_t>(1, std::max(st.glass1.size(), st.glass2.size()));
+		float gs = std::min(2.5f, (glass.w - 4) / (6.0f * longest - 1));
+		float lineH = 7 * gs + 4 * gs;
+		float ty = glass.y + (glass.h - (lineH + 7 * gs)) / 2.0f;
+		auto glassLine = [&](const std::string &t, float y) {
+			float tw = (6 * t.size() - 1) * gs, tx = glass.x + (glass.w - tw) / 2;
+			drawTextF(_ren, tx + 1, y + 1, t, gs, glow);
+			drawTextF(_ren, tx, y, t, gs, ink);
+		};
+		glassLine(st.glass1, ty);
+		if (((now - t0) / 600) % 2 == 0) glassLine(st.glass2, ty + lineH);
+		centerText(_ren, W / 2, py + ph + 18, st.line, 2, navy);
+		if (!st.sub.empty()) centerText(_ren, W / 2, py + ph + 46, st.sub, 2, soft);
+		for (int i = 0; i < nb; i++) {
+			SDL_Color tc = tealButton(_ren, btn[i], i == sel);
+			centerText(_ren, btn[i].x + btn[i].w / 2, btn[i].y + 13, st.buttons[i], 2, tc);
+		}
+		SDL_RenderPresent(_ren);
+		SDL_Delay(16);
+	}
+	restoreLogical(prevW, prevH);
+	return chosen;
+}
+
 void SdlFrontend::newspaper(const std::vector<Edition> &editions) {
 	const int W = 640, H = 480;
 	int prevW = 0, prevH = 0;
@@ -304,7 +400,7 @@ void SdlFrontend::newspaper(const std::vector<Edition> &editions) {
 	bool done = false, hover = false;
 	while (!done) {
 		SDL_Event ev;
-		while (SDL_PollEvent(&ev)) {
+		ctlPoll(); while (SDL_PollEvent(&ev)) {
 			if (ev.type == SDL_QUIT) { _quit = true; applyLogicalSize(); throw QuitRequested(); }
 			auto in = [&](int x, int y) { return x >= okB.x && x < okB.x + okB.w && y >= okB.y && y < okB.y + okB.h; };
 			if (ev.type == SDL_MOUSEMOTION) hover = in(ev.motion.x, ev.motion.y);
@@ -389,6 +485,7 @@ void SdlFrontend::menu(const std::string &title, const std::function<void(std::v
 	const bool gs = gameStyle();
 	const int W = 640, H = 480;
 	int scale = 2, lineH = gs ? 24 : 20;   // game style grows both to fill the screen
+	struct CtlMenuGone { std::string &m; std::string before; ~CtlMenuGone() { m = before; } } ctlMenuGone{_ctlMenu, _ctlMenu};
 	SDL_RenderSetLogicalSize(_ren, W, H);
 	SystemCursor cursorShown;
 	std::vector<MenuRow> rows;
@@ -446,7 +543,22 @@ void SdlFrontend::menu(const std::string &title, const std::function<void(std::v
 			}
 			return -1;
 		};
-		while (SDL_PollEvent(&ev)) {
+		ctlPoll();
+		{   // control channel: what this menu shows, and a row chosen by "pick <text>"
+			std::string m = "menu " + title + "\n";
+			for (int i = 0; i < (int)vis.size(); i++) {
+				const MenuRow &r = rows[vis[i]];
+				m += std::string(i == sel ? "> " : "  ") + (r.selectable ? "[" + std::to_string(i) + "] " : "    ") + r.label + (r.value.empty() ? "" : " = " + r.value) + "\n";
+			}
+			_ctlMenu = m;
+			if (!_ctlPick.empty()) {
+				std::string want = _ctlPick; _ctlPick.clear();
+				auto low = [](std::string t) { for (auto &c : t) c = (char)tolower((unsigned char)c); return t; };
+				for (int i = 0; i < (int)vis.size(); i++)
+					if (rows[vis[i]].selectable && (low(rows[vis[i]].label).find(low(want)) != std::string::npos || want == std::to_string(i))) { sel = i; if (rows[vis[i]].meter < 0) { clicked = i; delta = 1; } break; }
+			}
+		}
+		ctlPoll(); while (SDL_PollEvent(&ev)) {
 			if (ev.type == SDL_QUIT) { _quit = true; applyLogicalSize(); throw QuitRequested(); }
 			if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT) dragEnding = true;   // ends after this frame's drag value has been applied
 			if (ev.type == SDL_MOUSEMOTION && dragRow >= 0 && dragRow < (int)bars.size() && (ev.motion.state & SDL_BUTTON_LMASK))
@@ -690,7 +802,7 @@ int SdlFrontend::pickAvatar(const std::string &title, int current) {
 	SDL_Rect okB{W / 2 - 150, 336, 130, 28}, cancelB{W / 2 + 20, 336, 130, 28};
 	while (result == -2) {
 		SDL_Event ev;
-		while (SDL_PollEvent(&ev)) {
+		ctlPoll(); while (SDL_PollEvent(&ev)) {
 			if (ev.type == SDL_QUIT) { _quit = true; applyLogicalSize(); throw QuitRequested(); }
 			auto inside = [](SDL_Rect r, int x, int y) { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; };
 			if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
@@ -742,7 +854,7 @@ bool SdlFrontend::prompt(const std::string &title, const std::string &label, std
 	bool ok = false, done = false;
 	while (!done) {
 		SDL_Event ev;
-		while (SDL_PollEvent(&ev)) {
+		ctlPoll(); while (SDL_PollEvent(&ev)) {
 			if (ev.type == SDL_QUIT) { SDL_StopTextInput(); _quit = true; applyLogicalSize(); throw QuitRequested(); }
 			if (ev.type == SDL_TEXTINPUT) {
 				for (const char *c = ev.text.text; *c; c++)
@@ -960,7 +1072,7 @@ static int sciKey(const SDL_KeyboardEvent &k) {
 
 void SdlFrontend::pump() {
 	SDL_Event ev;
-	while (SDL_PollEvent(&ev)) {
+	ctlPoll(); while (SDL_PollEvent(&ev)) {
 		InputEvent e;
 		if (_ignoreInput && (ev.type == SDL_MOUSEMOTION || ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP || ev.type == SDL_TEXTINPUT ||
 		                     (ev.type == SDL_KEYDOWN && ev.key.keysym.sym != SDLK_F11 && ev.key.keysym.sym != SDLK_ESCAPE && !(_chatKeys && (ev.key.keysym.sym == SDLK_RETURN || ev.key.keysym.sym == SDLK_KP_ENTER || ev.key.keysym.sym == SDLK_F2 || ev.key.keysym.sym == SDLK_TAB))))) continue;   // the log drives the game
@@ -999,9 +1111,67 @@ void SdlFrontend::pump() {
 			for (const char *c = ev.text.text; *c; c++)
 				if ((unsigned char)*c >= 32 && (unsigned char)*c < 127) { e.type = 4; e.message = *c; e.x = _mx; e.y = _my; _queue.push_back(e); }
 			break;
+		case SDL_CONTROLLERDEVICEADDED: case SDL_CONTROLLERDEVICEREMOVED: case SDL_CONTROLLERAXISMOTION:
+		case SDL_CONTROLLERBUTTONDOWN: case SDL_CONTROLLERBUTTONUP:
+			padEvent(ev);
+			break;
 		default: break;
 		}
 	}
+}
+
+// A gamepad as Sierra's joystick.drv: the stick (or D-pad) reads as a 3x3 grid, a direction event (type 0x40,
+// message 1 up ... 8 up-left clockwise, 0 centred) whenever the cell changes; button 1 (A) and button 2 (B) give
+// joystick down/up events (0x100/0x200), button 2 with modifiers 3. The game's Event class turns a press into Enter
+// (button 1) or Esc (button 2). Start opens the settings.
+void SdlFrontend::padEvent(const SDL_Event &ev) {
+	auto reset = [&]() { _joyB1 = _joyB2 = false; _joyDir = _axX = _axY = _dpad = 0; };
+	if (ev.type == SDL_CONTROLLERDEVICEADDED) {
+		if (!_pad && (_pad = SDL_GameControllerOpen(ev.cdevice.which))) { reset(); LOGI("gamepad: %s", SDL_GameControllerName(_pad)); }
+		return;
+	}
+	const SDL_JoystickID mine = _pad ? SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(_pad)) : -1;
+	if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
+		if (_pad && ev.cdevice.which == mine) { SDL_GameControllerClose(_pad); _pad = nullptr; reset(); LOGI("gamepad removed"); }
+		return;
+	}
+	if (!_pad || ev.cbutton.which != mine) return;
+	InputEvent e;
+	e.x = _mx; e.y = _my;
+	if (ev.type == SDL_CONTROLLERBUTTONDOWN || ev.type == SDL_CONTROLLERBUTTONUP) {
+		const bool down = ev.type == SDL_CONTROLLERBUTTONDOWN;
+		const int b = ev.cbutton.button;
+		if (b == SDL_CONTROLLER_BUTTON_START) { if (down && _hotkey) _hotkey(6); return; }
+		if (_ignoreInput || !_joyOn) return;
+		if (b == SDL_CONTROLLER_BUTTON_A || b == SDL_CONTROLLER_BUTTON_B) {
+			bool &held = b == SDL_CONTROLLER_BUTTON_A ? _joyB1 : _joyB2;
+			if (held == down) return;
+			held = down;
+			e.type = down ? 0x100 : 0x200;
+			e.modifiers = b == SDL_CONTROLLER_BUTTON_A ? 0 : 3;
+			_queue.push_back(e);
+			return;
+		}
+		int bit = b == SDL_CONTROLLER_BUTTON_DPAD_UP ? 1 : b == SDL_CONTROLLER_BUTTON_DPAD_DOWN ? 2 : b == SDL_CONTROLLER_BUTTON_DPAD_LEFT ? 4 : b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT ? 8 : 0;
+		if (!bit) return;
+		_dpad = down ? _dpad | bit : _dpad & ~bit;
+	} else if (ev.type == SDL_CONTROLLERAXISMOTION) {
+		if (ev.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX) _axX = ev.caxis.value;
+		else if (ev.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) _axY = ev.caxis.value;
+		else return;
+		if (_ignoreInput || !_joyOn) return;
+	} else return;
+	// The driver's centre cell is half to one and a half times the centred reading: half the stick's travel.
+	const int half = 16384;
+	int col = _axX < -half ? 0 : _axX > half ? 2 : 1, row = _axY < -half ? 0 : _axY > half ? 2 : 1;
+	if (_dpad) { col = (_dpad & 4) ? 0 : (_dpad & 8) ? 2 : 1; row = (_dpad & 1) ? 0 : (_dpad & 2) ? 2 : 1; }
+	static const int dirs[9] = {8, 1, 2, 7, 0, 3, 6, 5, 4};   // joystick.drv's table at 0x6f
+	const int dir = dirs[row * 3 + col];
+	if (dir == _joyDir) return;
+	_joyDir = dir;
+	e.type = 0x40;
+	e.message = dir;
+	_queue.push_back(e);
 }
 
 void SdlFrontend::setInputSource(std::function<bool(long, InputEvent &, int &, int &)> s) {
@@ -1116,7 +1286,7 @@ int SdlFrontend::form(const std::string &title, std::vector<FormField> &fields, 
 	auto press = [&]() { if (focus < nf) { if (focus == nf - 1) result = 0; else focus++; } else result = focus - nf; };
 	while (result == -2) {
 		SDL_Event ev;
-		while (SDL_PollEvent(&ev)) {
+		ctlPoll(); while (SDL_PollEvent(&ev)) {
 			if (ev.type == SDL_QUIT) { SDL_StopTextInput(); _quit = true; applyLogicalSize(); throw QuitRequested(); }
 			if (ev.type == SDL_TEXTINPUT && focus < nf) {
 				FormField &f = fields[focus];

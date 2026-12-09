@@ -34,7 +34,7 @@ Decision: the engine must NOT depend on ScummVM. Chosen: clean-room SCI1.1 bytec
 - `engine/tools/resdump <dir>` results: CD = 812 resources, all method 0 (uncompressed), 70 scripts, 543 sync (voice). Floppy = 299 resources: method 0 x26, method 1 (LZW) x7, method 2 (Huffman) x266, 85 scripts.
 
 ## Next milestones
-Done: decompressors, script loader, VM core, kernels, graphics, sound, SDL host, menus, saves, online client, take-a-turn and live play with chat, recaps, watching from the start, mid-turn resume and game end (below; play-phase tested with 2 and 3 clients). Remaining: skipping absent players (client side), the asset mix/match polish, CD red-book audio. See RESUME.md (local) for the live checklist.
+Done: decompressors, script loader, VM core, kernels, graphics, sound, SDL host, menus, saves, online client, take-a-turn and live play with chat, recaps, watching from the start, mid-turn resume and game end, asset mixing, real MT-32 and speech-bubble captions (below; play-phase tested with 2 and 3 clients). Remaining: skipping absent players (client side), CD red-book audio, gamepad. See RESUME.md (local) for the live checklist.
 
 ## Multiplayer server (server/, Python 3 stdlib + sqlite3)
 Approved design: live (lobbies/quick-match, long-poll events) and take-a-turn (async inbox) modes share one game/turn model; server is a turn store (state blobs, hash chain, optimistic `base_seq`), not a rules simulator. Name + password accounts (scrypt), bearer tokens, served behind an nginx reverse proxy at `/jones/` (see server/deploy).
@@ -83,6 +83,7 @@ Behaviour taken from the drivers' disassembly (cms.drv, tandy3v.drv, ibmps1.drv;
 
 ## Requirement: switch / mix CD and floppy assets (user request)
 - Hotkey to switch asset set live, and a menu to mix and match per category.
+- Built (0.7.2): see "Asset mixing" below. Logic is always the CD's when the CD folder exists; the hotkey and Settings mix graphics, sound and speech, and a change saves the game and restores it after the rebuild.
 - Feasibility data (floppy vs CD, by resource type; same type+number): view 38 same / 54 differ; pic 6/1; script 0/85 (all differ); text 32/18; sound 1/34; vocab 11/3; font 9/0; cursor 3/0; palette 1/0; patch 2/1. Every floppy id exists on the CD (the CD adds 1 script, 2 text, 543 `sync` voice-sync). So the id spaces line up and a per-category source is mechanically possible.
 - Design: ResourceManager gets several sources and a per-category policy: Logic (script, vocab, text/messages), Graphics (view, pic, palette, font, cursor), Sound (sound), Speech (sync + audio map, CD only). Hotkey cycles presets (all-floppy, all-CD, CD graphics + floppy logic, ...); menu sets each category.
 - Constraints to respect: (1) Presentation categories (graphics, sound, speech) can be swapped live by flushing resource caches. (2) Logic (scripts) cannot be swapped mid-run safely because script state is in the VM; do it at a turn boundary by serialising the canonical game state, restarting the VM with the other script set, and re-applying the state (same machinery multiplayer needs). (3) Mixing graphics from one build with scripts from the other may misplace or mis-size sprites where the 54 differing views have different cels; must be tested empirically and may need per-view fallbacks. (4) Multiplayer: everyone in a game should use the same logic set; graphics/sound/speech can differ per player. Server `asset_kind` should therefore mean the logic set.
@@ -191,6 +192,9 @@ Local server: `python3 server/jonesd.py --db x.sqlite --port 7791`. One Xvfb dis
 ## Live relay and game end
 - Game end: `winnerSeat()` (a player's `finStat` set) at the end of a play turn -> `final:true` upload; every client works it out on replay and shows the winner, then leaves. The first finisher ends the online game. The win ceremony (script 234) runs before finStat is set, so `TurnPlay::ceremony` detects 'all goals met and finStat 0' and keeps replay at normal speed with sound.
 - Live relay: the active player's client posts `POST /games/{id}/live {base_seq,n,upto,log}` every ~18 polls (input events + pointer moves since the last chunk, same encoding as a turn); the server stores them as `live` events and deletes them when the turn is appended. Watchers' thread long-polls events and keeps chunks in order; the VM thread stops in the poll hook while `poll > upto`. When the `turn`/`done` event lands the stream is replaced by the recorded turn and checked (poll + digest) like a replay. Live games skip the move recap and fast-forward old turns.
+- Live follow on Windows (fixed in 0.7.3): the turn-in-progress placeholder ended at `1L << 40`, which does not fit a
+  32-bit `long` (Windows: undefined, a tiny value), so a watcher's segment "ended" and following stopped after ~4 s. `turnplay.h` now uses
+  `ph.end = 1000000000L` (fits 32 bits with room for the +1200 checks). Linux was never affected (64-bit long).
 - Mid-turn resume: the chunks of the turn in progress stay on the server (events kind `live`, any mode) until the turn is posted. Entering your own turn with chunks present replays them as input (turbo, muted) up to the last `upto` poll, then goes live with the chunk numbering continued. Quitting mid-turn drains the last chunk first; a crash loses at most ~0.3 s. After fast-forwarding a still screen the host must force a repaint (`Hooks.redraw` -> `needsRedraw`).
 
 ## Sending turn screen
@@ -203,6 +207,13 @@ See RESUME.md: SdlFrontend::sendingScreen shows the Socket City computer (built 
 
 ## Open findings (play-phase tests, 2026-12-07)
 - Win ceremony draws a light-blue block over the board's top-left (about game x 0..133, y 0..46), live and in replays.
+  Looked at 2026-12-09, not reproduced. winnerScript (234) adds view 0 to the picture twice at priority 1:
+  background1 (cel 4, white frame) at 69,44 and background2 (cel whichBody: 181x110 tinted backdrops, cel 0 =
+  light blue) at 70,45. View rules (bottom centre) put both at x -21..161, y -67..46, i.e. over the top-left. The
+  board (pic 11, CD and floppy alike) has priority 6 there, so they stay hidden, which is what the rig shows (rules
+  1-4, through the real startTurn path, smooth motion on). The block therefore means the priority map in that
+  corner was 0 at the time. Something in the online sessions must have cleared it (not the host menu bar: it draws
+  into a copy of the screen). Rig: `send g302 <goal> 0` x4 then `send g302 startTurn` runs the real ceremony.
 - The ceremony loops until the winner clicks; other players see all of it at normal speed (Tab works only if they chose Watch).
 - A take-a-turn player sitting on the waiting screen shows as AWAY in the lobby.
 - "started the turn again" (watcher sent back to the menu) no longer fires in practice, since a reopened turn resumes its chunk numbering.
@@ -216,8 +227,101 @@ See RESUME.md: SdlFrontend::sendingScreen shows the Socket City computer (built 
 - Releasing: write `release-notes/<version>.txt` ("- " lines), bump `version.h`, then `tools/release.sh` (stages in `engine/release-out`), `--deploy` to publish (`engine/release.conf`, git-ignored, names the host and folder), `--force-online` to make online play require this build, `--linux` to add the Linux binary. The manifest goes up last, after its files.
 - Released 0.7.0 (build 700) for win64 and linux64 on 2026-12-08; online play does not require it yet (`min_online_build` 0). Copies updated by hand to 0.7.0 show What's new once at their first start.
 - Tested 2026-12-08 on Linux (Xvfb, local server): a build offered a fake newer one, downloaded, installed, restarted into the newer build and showed What's new; the out-of-date screen for online; a damaged file gives "COULD NOT UPDATE JONES" and changes nothing. Not yet: Windows rename + restart, a slow download (the progress screen).
-- **Old games on a new version, verified 2026-12-08:** a real take-a-turn game (2 players, 13 turns, started on a build from before the updater) was opened by 0.7.0 against a copy of the server database: every turn replayed with matching poll counts and hashes and the client reached its own turn. Method: copy the DB, add a session for one seat, run a local server on it, start the client with `JONES_PLAY_GID=<id> JREPLAYLOG=1` (silent, Xvfb), choose Skip to my turn, and look for "your turn" and no "did not replay" in `jones.log`. Games made by the test bots hold fake states and cannot be replayed. Still to do: keep such a game's turns as golden test data and have `release.sh` refuse to publish when they stop replaying the same.
+- **Old games on a new version, verified 2026-12-08:** a real take-a-turn game (2 players, 13 turns, started on a build from before the updater) was opened by 0.7.0 against a copy of the server database: every turn replayed with matching poll counts and hashes and the client reached its own turn. Method: copy the DB, add a session for one seat, run a local server on it, start the client with `JONES_PLAY_GID=<id> JREPLAYLOG=1` (silent, Xvfb), choose Skip to my turn, and look for "your turn" and no "did not replay" in `jones.log`. Games made by the test bots hold fake states and cannot be replayed. Now automatic (2026-12-09): see "Replay check" below.
+
+## Replay check (release gate, 2026-12-09)
+- `server/golden/*.db`: real online games kept as test data, one game per file, trimmed from a copy of the live
+  database (that game's users, seats and turns only; accounts renamed seat1.., password fields blanked, vacuumed).
+  Now: game5.db (take-a-turn, 2 players, 14 turns, replay rules 1). The folder is in the private repo only.
+- `engine/tools/replay-check.sh [client]`: for each file, a local server on a copy, a session for the seat whose turn
+  is next, and the client run with `JONES_PLAY_GID` + `JONES_VERIFY_REPLAY=1` (dummy video/audio, no update check).
+  `TurnPlay::verifyRun()` skips watching and recaps, exits 0 on reaching that seat's own turn and 1 on any failure;
+  a turn ending at another poll or with another state digest fails. About 3 s for game 5. `REPLAY_KEEP=1` keeps the
+  work folder (logs), `REPLAY_GOLDEN=<dir>` checks other files.
+- `release.sh` runs it after the build (and now also stops when the server tests fail; their result line was hidden).
+- Proven to fail: a wrong state hash (fails at that turn), a moved click (turn goes out of step), an extra `Random`
+  draw (fails at turn 2).
+- `rules4.db` (2026-12-09): a take-a-turn game made on rules 4 with the test network below: 2 players, 6 turns over
+  two week changes (weekend cards), job applications (Format text), the Statistics screen, shopping, gamepad moves
+  and selects, a watched move and skipped ones, a client rejoining mid-game.
+- What the gates guard: both games replay exactly even when forced onto rules 1-3 (`JONES_FORCE_RULES=n`, honoured
+  only with `JONES_VERIFY_REPLAY`). So the gated changes of rules 2-4 (Format, save boxes, dialog sizes, transitions,
+  speech preload, gamepad) change only what is drawn or heard in normal play, never polls or game state; a missing
+  gate for them would not split a game. A change that does touch game state shows in both games (an extra `Random`
+  draw fails both at turn 2).
+
+## Test network: real clients driven by scripts (2026-12-09)
+- `server/tools/testnet.py start|stop|restart DIR`: a local jonesd on a fresh database in DIR. `game DIR [--mode
+  async|live] [--players N] [--rev R] [--avatars 0,1]`: players seat1..N and a started game; prints its id and writes
+  DIR/g<id>/seat<k>/jones.cfg. `info DIR GID`; `export DIR GID OUT.db` = a trimmed fixture for server/golden.
+- `engine/tools/jctl.sh start DIR` (with `JONES_PLAY_GID=<id>`) runs the real client in that seat folder (dummy video and
+  audio, no update check) with the control channel `JONES_CTL` (src/sdl_ctl.cpp), read at every event loop (game, host
+  menus, prompts). `cmd DIR ...`, `wait DIR REGEX [s]` (on the status line), `waitlog DIR REGEX [s]`, `status`, `menu`,
+  `stop`. Commands: `click/down/up/move X Y [r|m]` (game coordinates, into the input queue like the live mouse, so a
+  turn logs them), `key NAME` (SDL names, ctrl+/shift+), `text`, `pad a|b|start|dp..` / `pad hold|release` / `pad axis`
+  (an SDL virtual controller), `menu` (open host menu rows), `pick TEXT|N`, `status`, `shot FILE.png`, `quit`.
+- Status line: polls, open menu, game week (global 372), dialog name (global 502's object), setup seat, active player,
+  and TurnPlay's mode/turn/turns/seat/turnseat.
+- Default window 960x720: game x = (wx - 80) / 2.5, y = (wy - 60) / 3. Board (game coords): Employment 98,167;
+  Hi-Tech 220,167; Bank 20,120; Monolith 284,57; Z-Mart 284,17; Rent 104,17; Pawn 220,17; Socket City 276,167;
+  Factory 24,180; Black's 44,80; QT 276,103. Building dialogs: DONE 228,156, WORK 160,156; goal screen NEXT 228,156.
+  Employment: first employer row 128,83 (rows 8 apart), first job 104,97. A week begins with a weekend card (DONE).
+- A recap card ("<NAME>'S TURN") comes up for moves since your last turn: `pick Skip` or `pick Watch`.
 - Server updates keep games: games, turns and accounts live in the database, which a server update does not replace; schema changes only add columns (with defaults). A restart is a ~2 s gap; a turn sent in it gets the "Could not send your turn" retry and nothing is lost. A restart during a live game with watchers is not tested yet.
+
+## Sound while a host screen is up (2026-12-09)
+- Host screens (Esc / F12 / gamepad Start settings, chat, statistics, the online menu bar) stop the game's clock, so
+  the sequencer stopped and the synth held its last notes. `SoundSystem::hostPause(bool)` (counted, so screens can
+  nest) fades the mix out over 20 ms (`kPauseFade` = 882 frames), then renders silence without moving the synth or
+  speech on, and fades back in on resume. Called around every hotkey screen except F4 (jones_main `SoundHold`) and
+  around the host-only menu bar (`Graphics::soundHold`). Audio only: replays are unchanged.
+- Checked with `SDL_AUDIODRIVER=disk`: silent within 20 ms of Esc, silent while the menu is open, back at full level
+  after; largest sample step at the edges well under the music's own.
+- Bug found by the user (laptop, MT-32): music went quiet and stayed quiet after the volume slider was moved in the
+  menu. Every slider step sent controller 7 for 16 channels of every playing sound; paused, the MT-32 (Munt) is not
+  rendered, so its MIDI queue (~1000) overflowed on resume and the final levels and some notes were lost ("MIDI queue
+  full" in the log). Now `refreshVolumes` only marks the levels while host-paused and `hostPause(false)` sends them
+  once. Checked with the MT-32 ROMs: slider 100->40->100 in the menu comes back at full level, no messages lost;
+  100->41 matches a game started at 41%. MT-32 volume is steep: 41% is about -27 dB.
+
+## Reconnect screen (2026-12-09, mockup stage)
+- `SdlFrontend::reconnectScreen(refresh)`: the store computer (as `computerScreen`: light-blue ground, navy frame)
+  with two words on its glass (the second blinks), a navy line and a softer line under it, teal buttons side by
+  side. `refresh` fills `ReconnectState {glass1, glass2, line, sub, buttons}` at start and every second. Mouse,
+  Left/Right/Tab + Enter, Esc = last button, gamepad A/B/D-pad; the control channel's `menu` / `pick` work on it.
+- Test switch `JONES_TEST_RECONNECT=wait|bot|over` shows it at start with sample text.
+- To come (stand-in plan below): shown at start when jones.cfg has `livegame=<id>` and that live game is still on.
+
+## Live disconnects: stand-in bot (planned 2026-12-09, live games only)
+- Today: a dropped live player leaves the others on "WAITING FOR X" forever; nothing times out; `/skip` is never
+  called and a `skip` turn makes clients refuse the game. Reconnecting already resumes a half-played turn from the
+  server's `live` events (`TurnPlay::loadPartial`).
+- Plan: the server marks a seat silent for 60 s (`seats.last_seen`, refreshed by every client's `/events`
+  long-poll) and picks a "driver": the lowest other online seat whose client is new enough (`seats.client_build`).
+  The driver's client, already following the turn live and stopped at the stream's last poll, takes over there
+  (as `goLive` continues a resumed turn), plays with a worker bot and uploads the turn for the dropped seat. It
+  plays that seat's later turns too, until the player reconnects. Every client replays bot turns like any other,
+  so no kernel change and no replay-rules bump.
+- Worker bot: reads globals and object properties only. Player: `worksAt`, `wage`, `cash`, `rentOwed`; global 457 =
+  the place the marker is at, 502 = the open dialog. Places 0-12 are `Place` objects (room1.sc; click
+  `keyMouseX/keyMouseY`). Buttons by name: `workButton`, `exitButton`, `doneButton`, `relaxButton`; employers are
+  `WButton`s in employment.sc, jobs `JobDItem`, rent `payRent`. Get a job, work, pay rent, let the week end.
+
+## Sound Blaster speech timing (audblast.drv, 2026-12-09, replay rules 4)
+- Interpreter DoAudio (scidhv 232c:00eb, missed by Ghidra; jump table at 232c:0207): 1 preload loads the clip
+  (232c:0390: length = size * 60 / rate, as ours) and calls driver fn4, 2 play reuses a preloaded clip of the same
+  number (else loads it) and calls fn5, 6 position = driver fn7. Jones only uses preload then play (Main.sc proc0_18:
+  WPLAY, MouthSync init, PLAY), plus stop, rate (always 11025), position and resume.
+- Driver: fn4 holds the clip (flag 0x58): position reads 0, nothing sounds. fn5 starts it with the counter at 0; the
+  60 Hz service (fn1) adds one per tick and holds it while the next 16 KB DMA buffer is not loaded yet (no underruns
+  for us: the clip is in memory). fn7 returns the counter, -1 when stopped. Pause/resume = fn11/fn12.
+- Rate: fn8 stores it; the DSP gets time constant 256 - 1000000/rate (command 0x40, rounded down), so the card plays
+  at 1000000 / (1000000/rate): 11025 Hz -> 11111 Hz, 0.8% fast. The game still times the line at 11025.
+- Ours: `speechPreload`/`speechStart` (rules 4; before, both subops started the clip, so it was read twice and
+  restarted); `dac-sb` renders at the card's rate. Clip 75 renders 4.930 s on dac-sb (54780 bytes / 11111 Hz) and
+  4.969 s on the Disney output; silent and at position 0 while held. The rig routes through the Pawn Shop give the
+  same state hashes and polls as before under rules 3 and 4. The other DACs keep the nominal rate (their drivers
+  not checked).
 
 ## MT-32 music (Munt)
 With MT-32 ROM images present, the MT-32 choice plays through Munt's emulation of the module (libmt32emu 2.8.6, copied
@@ -327,3 +431,90 @@ AvoidPath, Sort, ATan, Lock (Lock is a no-op); a callk past the table throws wit
   Jones asks 0-3 only to prompt for a save disk on a floppy drive, which never happens here.
 - Left as they are: MemoryInfo (only the debug showMem), Load/UnLoad/DisposeScript (resources load on demand),
   DoAudio 9/10 (audLANGUAGE, audCD: CD answers 1; audCD only in a debug path of Sync).
+
+## Drawing kernels checked against the interpreters (2026-12-08, replay rules 3)
+- **TextSize** (scidhv 1a79:0006, SCIV256 19a8:0008): width < 0 = one line as wide as the text; width 0 = wrap at
+  192 and narrow to the longest line; width > 0 = wrap at that width and **keep it**. Print sizes its DText at 100
+  (or #width), so every Print text box is 100 wide with the text centred (mode 1): "Quitting?" is a 110-wide dialog,
+  not one hugging the word. Before, we wrapped at 320 and always narrowed. This moves dialog items, so the new sizes
+  only apply from replay rules 3 (`compatRev >= 3`); older online games keep the old sizes. jonesctl now runs the
+  newest rules too (`JONES_RULES=n` for an older game's); before, the rig always ran rules 1.
+- **Line breaking** (1a79:0129, `Graphics::wrapText`): a line ends at CR, LF, CR LF or LF CR, or at the last space
+  whose text *before* it fits (we used to count the trailing space and break a word early); the space broken at is
+  dropped (only one); a line with no space breaks inside the word; a final newline adds no empty line; empty text has
+  no lines. Pixels only, so not behind the replay rules.
+- **Display** (1788:0414; options through a jump table at 1788:05f2): colour 0 (not the port's pen colour), the
+  port's font, no background; no dsWIDTH = one line. dsCOORD moves the port's pen **and it stays there**; a box that
+  would pass y 200 or x 320 moves the pen back onto the screen. dsBACKGROUND fills the whole box (not each line).
+  107 dsSAVEPIXELS returns the saved box, 108 dsRESTOREPIXELS restores one and returns at once, 121 = don't show.
+  Every other port setting (colour, font, mode, grey) is put back afterwards.
+- **Graph** (2439:1184): DRAW_LINE (4) writes colour, priority and control, each skipped when its low byte is 255
+  (-1); FILL_BOX (11) and the background/foreground fills (9/10) are clipped to the port's rectangle (23e3:04eb);
+  mask 2 sets priority keeping control, 4 sets control keeping priority. A port in pen mode 2 swaps colour and
+  priority instead (Jones never sets it). UPDATE_BOX (12) clips to the port and shows the box: we show everything.
+- **Menus across a restore:** AddMenu runs once when the board starts, so a restored game (Restore, or the asset
+  change in 0.7.2) had no menu bar and no F-key/Ctrl shortcuts. The graphics state blob now ends with "MENU" and the
+  menus; saves from before 0.7.3 still load, without the menu bar.
+- Not checked: the 100-wide caption bubble against the floppy original (the floppy board takes no rig clicks); game 5's
+  online turns were not replayed again on rules 3 (they run rules 1, which keep the old TextSize).
+- Checked by rig screenshots against HEAD: week counter, employer list, broker panel and the Can't Restore dialog
+  are pixel-identical; "Quitting?" changes as above.
+
+## Dialog controls, Format and save boxes (2026-12-08, replay rules 4)
+- **DrawControl** (scidhv 162d:0708, jump table at 162d:09da; InsetRect 23e3:0460 is (rect, dx, dy)). Erase = port
+  back colour, frame = 1-pixel lines in the pen colour, both port-clipped. Button: erase + frame one pixel outside,
+  text centred one pixel inside, grey when state&1 is clear. Text: erase one pixel outside, text in the box with its
+  mode. Edit: erase inside, frame outside, text from the corner; when selected the cursor is an inverted box over
+  the character at `cursor` (1 wide at the end). Icon: the cel at priority -1, framed when state&0x20. Selector
+  (6/7, 162d:0a62): erase, frame outside, arrow chars 0x18/0x19 centred in font 0 at the top and in the bottom 10
+  rows, a frame 10 rows in from top and bottom, then `y` lines of `x` chars of `text` in the item's font; the line at
+  `cursor` (a pointer into text) is inverted except in type 7. Selected (state&8) adds a frame at the item's rect
+  except for edit, icon and type 6. Before, buttons were filled and inverted when selected and selectors drew only a
+  frame: the Statistics screen (F4, inventories.sc, type 7) showed an empty box.
+- **Grey text** (2439:132e): glyph rows are ANDed with 0x55 on even screen rows and 0xAA on odd ones, bits counted from
+  the glyph's left edge (`Graphics::drawChar(..., grey)`).
+- **HiliteControl** (162d:06b0): types 1-5 invert their nsRect; InvertRect (23e3:021f) = fill in pen mode 2, which
+  swaps the port's pen and back colours and leaves other colours (2439:0000). Twice restores the pixels.
+- **Format** (1788:11c6 + sprintf 1502:003c, rules 4): one flag after % ('-' left, '=' centred with the pad split
+  (w-len)/2 on the left, none right); a width starting with '0' fills with zeros only without a flag; a %s argument
+  under 1000 is a text resource number and the next argument the string's index; c d u x s, anything else copied.
+  Before, "%=25s" printed "25s" and ate the argument, and %s of a resource printed nothing (Statistics: name,
+  "Works at"/"As a" lines from resource 700, "Unemployed").
+- **SAVE_BOX** (2439:0f66, rules 4): clipped to the port, handle 0 for an empty box, only the mapMask maps (1 visual,
+  2 priority, 4 control) come back on restore. Display's save pixels uses mask 1. Before: unclipped, all maps.
+- **REDRAW_BOX** (13, 1c6f:0bdc) redraws the cast in the box and shows it: we recompose every frame, so present().
+- Rig: `send` takes `<seg>:<off>` objects and arguments (numbers, g<N>, seg:off); `names` prints seg:off. A save from
+  before 0.7.3 has no menus: `names menubar`, `send <seg:off> init` puts them back. The Statistics screen opens with
+  `names inventories`, `send <seg:off> init g2` (the item is disabled until the turn starts).
+- Checked against HEAD (rules 3 and 4): Pawn Shop, its buttons and Buy, and closing the Quit dialog are
+  pixel-identical with the same poll count; only the Quit dialog's buttons change (double frame for the default).
+  Not checked: the floppy interpreter's DrawControl (assumed the same), the pawn selector with items in it.
+
+## Gamepad (joystick.drv, 2026-12-08, replay rules 4)
+- Interpreter: GetEvent calls the joystick driver's poll (scidhv 1620:003d) when one is loaded; the driver fills one
+  event and 1620:007b posts it with the pointer position. Driver poll (drv fn3): a change of button 1 gives type 0x100
+  (down) / 0x200 (up), modifiers 0; else a change of button 2 gives the same with modifiers 3; else a change of the
+  stick's cell gives type 0x40 with the direction (also 0 when it comes back to the centre). A repeat interval (fn6,
+  the Joystick kernel's subop 12) repeats a held direction: Jones never calls Joystick, so no repeats.
+- Stick: calibrated at start (fn1); the centre cell runs from half to one and a half times the centred reading on
+  each axis, so a 3x3 grid; direction table at 0x6f: up-left 8, up 1, up-right 2, left 7, centre 0, right 3,
+  down-left 6, down 5, down-right 4.
+- The game (System.sc Event new) turns 0x100 into a key: Enter (13), or Esc (27) when modifiers & 3. Direction
+  events move the pointer between hotspots (KeyMouse.sc), as the arrow keys do.
+- Ours (`SdlFrontend::padEvent`): SDL game controller, left stick (cell edges at half travel, 16384) or D-pad (wins
+  when held); A = button 1, B = button 2; Start opens the settings. One pad at a time (first one plugged in).
+- Online log: types above 254 are written as byte 255 + the full type (turnplay encode/decode). A 0.7.3 client
+  cannot read that, so gamepad events only go to games on rules 4 or newer (`SdlFrontend::joystick`, set where
+  jones_main sets `compatRev`); local games always get them.
+- Rig: `joy dir <0-8>`, `joy press <1|2>`. Tested: on the board up/right/button 1 walks into the Pawn Shop with the
+  pointer on PAWN; an SDL virtual controller (scratch test linking `sdl_frontend.cpp`) gives the expected events for
+  stick, D-pad, A and B, none inside the dead zone and none under rules 3. Not tried with a real pad. Host screens
+  (settings, online menus) do not take the pad apart from Start.
+- Determinism checked in the rig: the same route (into the Pawn Shop and out with Esc / button 2) recorded with the
+  pad and with the keys, then replayed from the dumped log, ends with the recorded state hash at the same poll.
+  The online log encoding is byte-identical to before for existing event kinds (checked against a718ade's
+  turnplay.h) and gamepad events round-trip.
+- Rig fixes found on the way: `dump` now also writes `mouse.txt` (the pointer at each poll where it changed), and a
+  replay with a pointer track no longer takes the pointer from each event's x,y. An event's x,y can be from before
+  the game warped the pointer (KeyMouse), and setting it back made replays diverge. Not rechecked on an F10 recording
+  (none kept).
