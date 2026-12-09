@@ -43,11 +43,40 @@ void fillBox(Graphics &g, Rect r, int mask, int color, int pri, int ctl) {
 		}
 }
 
-void drawLine(Graphics &g, int x0, int y0, int x1, int y1, int color) {
+// Clips a screen rectangle to the current port, as the interpreter's fill and update boxes do (scidhv 23e3:04eb).
+Rect portClip(Graphics &g, Rect r) {
+	const Rect &f = g.ports[g.curPort].frame;
+	r.l = std::clamp(r.l, f.l, f.r); r.r = std::clamp(r.r, f.l, f.r);
+	r.t = std::clamp(r.t, f.t, f.b); r.b = std::clamp(r.b, f.t, f.b);
+	if (r.r < r.l) r.r = r.l;
+	return r;
+}
+
+// InvertRect (scidhv 23e3:021f): a fill in pen mode 2, clipped to the port: its pen and back colours swap, others stay.
+void invertBox(Graphics &g, Rect q) {
+	const Port &p = g.ports[g.curPort];
+	q = clipRect(portClip(g, q));
+	for (int y = q.t; y < q.b; y++)
+		for (int x = q.l; x < q.r; x++) {
+			size_t k = (size_t)y * kScreenW + x;
+			uint8_t c = g.screen[k];
+			if (c == (uint8_t)p.fore) c = (uint8_t)p.back; else if (c == (uint8_t)p.back) c = (uint8_t)p.fore;
+			g.screen[k] = g.bg[k] = c;
+		}
+	g.dirty = true;
+}
+
+// color, pri or ctl < 0 leaves that map alone.
+void drawLine(Graphics &g, int x0, int y0, int x1, int y1, int color, int pri = -1, int ctl = -1) {
 	g.dirty = true;
 	int dx = std::abs(x1 - x0), dy = -std::abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx + dy;
 	for (;;) {
-		if (x0 >= 0 && y0 >= 0 && x0 < kScreenW && y0 < kScreenH) { size_t o = (size_t)y0 * kScreenW + x0; g.screen[o] = g.bg[o] = (uint8_t)color; }
+		if (x0 >= 0 && y0 >= 0 && x0 < kScreenW && y0 < kScreenH) {
+			size_t o = (size_t)y0 * kScreenW + x0;
+			if (color >= 0) g.screen[o] = g.bg[o] = (uint8_t)color;
+			if (pri >= 0) g.pri[o] = g.bgPri[o] = (uint8_t)pri;
+			if (ctl >= 0) g.bgCtl[o] = (uint8_t)ctl;
+		}
 		if (x0 == x1 && y0 == y1) break;
 		int e2 = 2 * err;
 		if (e2 >= dy) { err += dy; x0 += sx; }
@@ -64,7 +93,51 @@ std::string formatString(Vm &v, Graphics &g, Value *a, int argc, int &argi) {
 	return fmt;
 }
 
+// Format as the interpreter does it (scidhv 1788:11c6, 1502:003c): one flag after % ('-' left, '=' centred, none right),
+// a width ('0' first fills with zeros when there is no flag), and a %s argument under 1000 is a text resource number
+// followed by the string's index. Replay rules 4: it changes the text dialogs are sized from.
+std::string doFormatRev4(Vm &v, Graphics &g, int argc, Value *a) {
+	int ai = 0;
+	const std::string fmt = formatString(v, g, a, argc, ai);
+	std::string out;
+	for (size_t i = 0; i < fmt.size(); i++) {
+		if (fmt[i] != '%') { out += fmt[i]; continue; }
+		if (++i >= fmt.size()) break;
+		int just = 0;   // 0 right, 1 centre, 2 left
+		if (fmt[i] == '-') { just = 2; i++; } else if (fmt[i] == '=') { just = 1; i++; }
+		int width = 0;
+		bool zero = false;
+		if (i < fmt.size() && isdigit((unsigned char)fmt[i])) {
+			zero = fmt[i] == '0' && just == 0;
+			while (i < fmt.size() && isdigit((unsigned char)fmt[i])) width = width * 10 + (fmt[i++] - '0');
+		}
+		if (i >= fmt.size()) break;
+		const char c = fmt[i];
+		std::string piece;
+		auto arg = [&]() { return ai < argc ? a[ai++] : Value(); };
+		if (c == 'd') piece = std::to_string(arg().s());
+		else if (c == 'u') piece = std::to_string(arg().off);
+		else if (c == 'x') { char b[8]; snprintf(b, sizeof b, "%x", arg().off); piece = b; }
+		else if (c == 'c') piece = std::string(1, (char)arg().off);
+		else if (c == 's') {
+			Value s = arg();
+			if (s.isInt() && s.off < 1000) piece = g.text(s.off, arg().off);
+			else if (!s.isInt()) piece = v.readString(s);
+		} else { out += c; continue; }   // anything else (also %%) is copied
+		const int len = (int)piece.size();
+		if (width > len) {
+			const int pad = just == 0 ? width - len : just == 1 ? (width - len) / 2 : 0;
+			std::string field((size_t)width, zero ? '0' : ' ');
+			field.replace((size_t)pad, (size_t)len, piece);
+			piece = field;
+		}
+		out += piece;
+	}
+	return out;
+}
+
 std::string doFormat(Vm &v, Graphics &g, int argc, Value *a) {
+	if (v.compatRev >= 4) return doFormatRev4(v, g, argc, a);
 	int ai = 0;
 	std::string fmt = formatString(v, g, a, argc, ai);
 	std::string out;
@@ -108,7 +181,7 @@ struct Cast {
 };
 
 // Draws word-wrapped text; (x, y) are screen coordinates. Returns the height used.
-int drawText(Graphics &G, const std::string &s, int x, int y, int maxw, int align, int fontNo, int color, int back) {
+int drawText(Graphics &G, const std::string &s, int x, int y, int maxw, int align, int fontNo, int color, int back, bool grey = false) {
 	const Font *f = G.font(fontNo);
 	if (!f) return 0;
 	if (maxw <= 0) maxw = kScreenW;
@@ -120,15 +193,57 @@ int drawText(Graphics &G, const std::string &s, int x, int y, int maxw, int alig
 		if (align == 1) lx = x + (maxw - lw) / 2;
 		else if (align == -1) lx = x + maxw - lw;
 		if (back >= 0) fillBox(G, Rect{lx, ly, lx + lw, ly + f->height}, 1, back, 0, 0);
-		for (unsigned char c : ln) { G.drawChar(*f, c, lx, ly, color); lx += f->charWidth(c); }
+		for (unsigned char c : ln) { G.drawChar(*f, c, lx, ly, color, grey); lx += f->charWidth(c); }
 		ly += f->height;
 	}
 	return ly - y;
 }
 
-void frameBox(Graphics &g, Rect r, int color) {
-	drawLine(g, r.l, r.t, r.r - 1, r.t, color); drawLine(g, r.l, r.b - 1, r.r - 1, r.b - 1, color);
-	drawLine(g, r.l, r.t, r.l, r.b - 1, color); drawLine(g, r.r - 1, r.t, r.r - 1, r.b - 1, color);
+// The size of a text box as the interpreters measure it (scidhv 1a79:0006, SCIV256 19a8:0008): width < 0 is one line as
+// wide as the text; 0 wraps at 192 and narrows to the longest line; > 0 wraps at that width and keeps it.
+void textBoxSize(Graphics &g, const std::string &s, int font, int width, int &w, int &h) {
+	const Font *f = g.font(font);
+	const int lh = f ? f->height : 0;
+	if (width < 0) { w = g.textWidth(s, font); h = lh; return; }
+	const int maxw = width ? width : 192;
+	const std::vector<std::string> lines = g.wrapText(s, maxw, font);
+	int longest = 0;
+	for (const std::string &ln : lines) longest = std::max(longest, g.textWidth(ln, font));
+	w = width == 0 && longest < maxw ? longest : maxw;
+	h = lh * (int)lines.size();
+}
+
+// Graph SAVE_BOX / RESTORE_BOX (and Display's save and restore pixels). Replay rules 4 save as the interpreter (scidhv
+// 2439:0f66): clipped to the port, nothing (handle 0) for an empty box, and only the maps in the mask come back.
+int saveBox(Graphics &g, Rect rc, int mask = 7, bool asInterpreter = false) {
+	rc = clipRect(asInterpreter ? portClip(g, rc) : rc);
+	if (asInterpreter && (rc.r <= rc.l || rc.b <= rc.t)) return 0;
+	Graphics::Saved s;
+	s.r = rc;
+	s.mask = asInterpreter ? mask : 7;
+	for (int y = rc.t; y < rc.b; y++) {
+		size_t o = (size_t)y * kScreenW + rc.l, n = (size_t)std::max(0, rc.r - rc.l);
+		auto add = [&](std::vector<uint8_t> &dst, const std::vector<uint8_t> &src) { dst.insert(dst.end(), src.begin() + o, src.begin() + o + n); };
+		add(s.scr, g.screen); add(s.bgv, g.bg); add(s.pr, g.pri); add(s.bpr, g.bgPri); add(s.bct, g.bgCtl);
+	}
+	int h = g.nextSaved++;
+	g.saved[h] = std::move(s);
+	return h;
+}
+
+void restoreBox(Graphics &g, int handle) {
+	auto it = g.saved.find(handle);
+	if (it == g.saved.end()) return;
+	Graphics::Saved &s = it->second;
+	size_t n = (size_t)std::max(0, s.r.r - s.r.l), k = 0;
+	for (int y = s.r.t; y < s.r.b; y++, k += n) {
+		size_t o = (size_t)y * kScreenW + s.r.l;
+		if (s.mask & 1) { std::memcpy(&g.screen[o], &s.scr[k], n); std::memcpy(&g.bg[o], &s.bgv[k], n); }
+		if (s.mask & 2) { std::memcpy(&g.pri[o], &s.pr[k], n); std::memcpy(&g.bgPri[o], &s.bpr[k], n); }
+		if (s.mask & 4) std::memcpy(&g.bgCtl[o], &s.bct[k], n);
+	}
+	g.saved.erase(it);
+	g.dirty = true;
 }
 
 } // namespace
@@ -147,8 +262,45 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 		G->ticks++;
 		if (Frontend *fe = G->frontend()) fe->waitUntil(G->ticks);
 	};
-	vm.addStateProvider([G](std::vector<uint8_t> &out) { G->saveState(out); },
-	                    [G](const uint8_t *&p, const uint8_t *end) { G->loadState(p, end); });
+	// The game's menu bar (AddMenu runs once, when the board starts, so a restored game needs it from the save).
+	struct MItem { std::string text, accel; int code = 0, key = 0; bool enabled = true, sep = false; };
+	struct MMenu { std::string title; std::vector<MItem> items; };
+	auto menus = std::make_shared<std::vector<MMenu>>();
+	// Graphics state, then (since 0.7.3) "MENU" and the menus; older saves end before it and restore without a menu bar.
+	vm.addStateProvider([G, menus](std::vector<uint8_t> &out) {
+		G->saveState(out);
+		auto u32 = [&](uint32_t v) { for (int i = 0; i < 4; i++) out.push_back((uint8_t)(v >> (8 * i))); };
+		auto str = [&](const std::string &t) { u32((uint32_t)t.size()); out.insert(out.end(), t.begin(), t.end()); };
+		out.insert(out.end(), {'M', 'E', 'N', 'U'});
+		u32((uint32_t)menus->size());
+		for (const MMenu &m : *menus) {
+			str(m.title);
+			u32((uint32_t)m.items.size());
+			for (const MItem &it : m.items) { str(it.text); str(it.accel); u32((uint32_t)it.code); u32((uint32_t)it.key); u32((it.enabled ? 1u : 0u) | (it.sep ? 2u : 0u)); }
+		}
+	}, [G, menus](const uint8_t *&p, const uint8_t *end) {
+		G->loadState(p, end);
+		menus->clear();
+		if (end - p < 8 || memcmp(p, "MENU", 4)) return;
+		p += 4;
+		bool ok = true;
+		auto u32 = [&]() -> uint32_t { if (end - p < 4) { ok = false; return 0; } uint32_t v = p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); p += 4; return v; };
+		auto str = [&]() { uint32_t n = u32(); if (!ok || (uint32_t)(end - p) < n) { ok = false; return std::string(); } std::string t((const char *)p, n); p += n; return t; };
+		std::vector<MMenu> got;
+		for (uint32_t nm = u32(); ok && got.size() < nm && nm < 64;) {
+			MMenu m;
+			m.title = str();
+			for (uint32_t ni = u32(); ok && m.items.size() < ni && ni < 256;) {
+				MItem it;
+				it.text = str(); it.accel = str(); it.code = (int)u32(); it.key = (int)u32();
+				const uint32_t f = u32();
+				it.enabled = f & 1; it.sep = f & 2;
+				m.items.push_back(std::move(it));
+			}
+			got.push_back(std::move(m));
+		}
+		if (ok) *menus = std::move(got);
+	});
 
 	// DrawPic picture [style [clear [palette]]]. Since replay rev 2, as the interpreter does: draw into the bitmaps only, keep
 	// the style, mark the picture not yet shown; the next Animate shows it with the style. Older games show it at once.
@@ -239,43 +391,23 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 	});
 
 	// --- Graph ---
-	vm.setKernel("Graph", [G](Vm &, int argc, Value *a) {
+	vm.setKernel("Graph", [G](Vm &v, int argc, Value *a) {
 		if (argc < 1) return Value();
 		Port &p = G->ports[G->curPort];
 		Value *r = a + 1;
 		switch (a[0].s()) {
 		case 2: return I(256);
-		case 4: drawLine(*G, r[1].s() + p.ox, r[0].s() + p.oy, r[3].s() + p.ox, r[2].s() + p.oy, r[4].s()); break;
-		case 7: { // save box: top left bottom right mapMask
-			Rect rc = clipRect(portRect(*G, r));
-			Graphics::Saved s;
-			s.r = rc;
-			for (int y = rc.t; y < rc.b; y++) {
-				size_t o = (size_t)y * kScreenW + rc.l, n = (size_t)(rc.r - rc.l);
-				auto add = [&](std::vector<uint8_t> &dst, const std::vector<uint8_t> &src) { dst.insert(dst.end(), src.begin() + o, src.begin() + o + n); };
-				add(s.scr, G->screen); add(s.bgv, G->bg); add(s.pr, G->pri); add(s.bpr, G->bgPri); add(s.bct, G->bgCtl);
-			}
-			int h = G->nextSaved++;
-			G->saved[h] = std::move(s);
-			return I(h);
-		}
-		case 8: { // restore
-			auto it = G->saved.find(r[0].off);
-			if (it == G->saved.end()) break;
-			Graphics::Saved &s = it->second;
-			size_t n = (size_t)(s.r.r - s.r.l), k = 0;
-			for (int y = s.r.t; y < s.r.b; y++, k += n) {
-				size_t o = (size_t)y * kScreenW + s.r.l;
-				std::memcpy(&G->screen[o], &s.scr[k], n); std::memcpy(&G->bg[o], &s.bgv[k], n);
-				std::memcpy(&G->pri[o], &s.pr[k], n); std::memcpy(&G->bgPri[o], &s.bpr[k], n); std::memcpy(&G->bgCtl[o], &s.bct[k], n);
-			}
-			G->saved.erase(it);
-			G->dirty = true;
+		case 4: {   // DRAW_LINE y1 x1 y2 x2 color priority control: -1 (any value whose low byte is 255) skips that map
+			auto arg = [&](int k) { int v = argc > k + 1 ? r[k].s() : -1; return (v & 0xff) == 0xff ? -1 : v & 0xff; };
+			const int pri = arg(5);
+			drawLine(*G, r[1].s() + p.ox, r[0].s() + p.oy, r[3].s() + p.ox, r[2].s() + p.oy, arg(4), pri < 0 ? -1 : pri & 15, arg(6) < 0 ? -1 : arg(6) & 15);
 			break;
 		}
-		case 9: fillBox(*G, portRect(*G, r), 1, p.back, 0, 0); break;
-		case 10: fillBox(*G, portRect(*G, r), 1, p.fore, 0, 0); break;
-		case 11: fillBox(*G, portRect(*G, r), r[4].s(), r[5].s(), argc > 7 ? r[6].s() : 0, argc > 8 ? r[7].s() : 0); break;
+		case 7: return I(saveBox(*G, portRect(*G, r), argc > 5 ? r[4].s() : 7, v.compatRev >= 4));   // save box: top left bottom right mapMask
+		case 8: restoreBox(*G, r[0].off); break;
+		case 9: fillBox(*G, portClip(*G, portRect(*G, r)), 1, p.back, 0, 0); break;
+		case 10: fillBox(*G, portClip(*G, portRect(*G, r)), 1, p.fore, 0, 0); break;
+		case 11: fillBox(*G, portClip(*G, portRect(*G, r)), r[4].s(), r[5].s(), argc > 7 ? r[6].s() : 0, argc > 8 ? r[7].s() : 0); break;
 		case 12: case 13: G->present(); break;
 		default: break;
 		}
@@ -312,6 +444,15 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 		return a[2];
 	});
 	vm.setKernel("TextSize", [G](Vm &v, int argc, Value *a) {
+		if (v.compatRev >= 3) {   // replay rules 3: the interpreter's sizes (dialog items are laid out from them)
+			const std::string s = a[1].isInt() ? "" : v.readString(a[1]);
+			int font = argc > 2 ? a[2].s() : -1;
+			if (font == -1) font = G->ports[G->curPort].font;
+			int w = 0, h = 0;
+			textBoxSize(*G, s, font, argc > 3 ? a[3].s() : 0, w, h);
+			if (Value *r = v.cell(a[0])) { r[0] = I(0); r[1] = I(0); r[2] = I(h); r[3] = I(w); }
+			return Value();
+		}
 		std::string s = a[1].isInt() ? "" : v.readString(a[1]);
 		int font = argc > 2 ? a[2].s() : 0, maxw = argc > 3 ? a[3].s() : 0;
 		const Font *f = G->font(font);
@@ -332,31 +473,43 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 		if (Value *r = v.cell(a[0])) { r[0] = I(0); r[1] = I(0); r[2] = I(lines * lh); r[3] = I(w); }
 		return Value();
 	});
+	// Display text [options]: as scidhv 1788:0414. Colour 0, the port's font, no background, one line (dsWIDTH wraps);
+	// dsCOORD moves the port's pen and the pen stays there; a box that would run off the 320x200 screen moves the pen
+	// back onto it. The background fills the whole box. Every other port setting comes back afterwards.
 	vm.setKernel("Display", [G, txt](Vm &v, int argc, Value *a) {
 		int i = 0;
 		std::string s;
 		if (a[0].isInt()) { s = G->text(a[0].off, argc > 1 ? a[1].off : 0); i = 2; }
 		else { s = v.readString(a[0]); i = 1; }
 		Port &p = G->ports[G->curPort];
-		int color = p.fore, back = -1, font = p.font, width = 0, align = 0, x = p.penX, y = p.penY;
+		int color = 0, back = -1, font = p.font, width = -1, align = 0;
+		bool save = false;
 		for (; i < argc; i++) {
 			switch (a[i].s()) {
-			case 100: x = a[i + 1].s(); y = a[i + 2].s(); i += 2; break;
+			case 100: p.penX = a[i + 1].s(); p.penY = a[i + 2].s(); i += 2; break;
 			case 101: align = a[++i].s(); break;
 			case 102: color = a[++i].s(); break;
 			case 103: back = a[++i].s(); break;
-			case 104: ++i; break;
+			case 104: ++i; break;   // dsGRAY
 			case 105: font = a[++i].s(); break;
 			case 106: width = a[++i].s(); break;
-			case 107: break;      // dsSAVEPIXELS: not needed, windows save their own bits
-			case 108: ++i; break; // dsRESTOREPIXELS
+			case 107: save = true; break;   // dsSAVEPIXELS: the saved box is the result
+			case 108: if (i + 1 < argc) restoreBox(*G, a[i + 1].off); return Value();   // dsRESTOREPIXELS handle
 			default: break;
 			}
 		}
-		int maxw = width > 0 ? width : (p.frame.r - p.ox - x);
+		int w = 0, h = 0;
+		textBoxSize(*G, s, font, width, w, h);
+		if (p.penY + h > 200) p.penY = 200 - h;
+		if (p.penX + w > 320) p.penX = 320 - w;
+		const int x = p.penX, y = p.penY;
+		const Rect box{x + p.ox, y + p.oy, x + w + p.ox, y + h + p.oy};
+		Value result;
+		if (save) result = I(saveBox(*G, box, 1, v.compatRev >= 4));
 		std::vector<uint8_t> before;
 		if (!txt->cast.empty()) before = G->bg;
-		int h = drawText(*G, s, x + p.ox, y + p.oy, maxw, align, font, color, back);
+		if (back != -1) fillBox(*G, portClip(*G, box), 1, back, 0, 0);
+		drawText(*G, s, box.l, box.t, w, align, font, color, -1);
 		if (!before.empty()) {
 			// Which animated objects does the text sit on?
 			int tl = x + p.ox, tt = y + p.oy, tb = y + p.oy + std::max(h, 1);
@@ -374,59 +527,107 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 				txt->items.push_back(std::move(it));
 			}
 		}
-		return Value();
+		return result;
 	});
 
-	// --- dialog controls (type: 1 button, 2 text, 3 edit, 4 icon, 6/7 selector) ---
+	// --- dialog controls (type: 1 button, 2 text, 3 edit, 4 icon, 6/7 selector), as scidhv 162d:0708 draws them ---
+	// Rectangles shrink and grow by one pixel the way the interpreter's InsetRect calls do; erase = the port's back colour,
+	// frame = one-pixel lines in its pen colour, both clipped to the port. state: 1 enabled (else grey text), 8 selected
+	// (a second frame, or the edit cursor), 0x20 framed icon.
 	vm.setKernel("DrawControl", [G](Vm &v, int, Value *a) {
 		Value o = a[0];
 		Port &p = G->ports[G->curPort];
-		int type = prop(v, o, "type"), state = prop(v, o, "state");
+		const int type = prop(v, o, "type"), state = prop(v, o, "state");
 		Rect r{prop(v, o, "nsLeft") + p.ox, prop(v, o, "nsTop") + p.oy, prop(v, o, "nsRight") + p.ox, prop(v, o, "nsBottom") + p.oy};
-		bool selected = state & 8, enabled = state & 1;
-		int fg = enabled ? p.fore : 8;
+		auto inset = [](Rect &q, int dx, int dy) { q.l += dx; q.r -= dx; q.t += dy; q.b -= dy; };
+		auto erase = [&](Rect q) { fillBox(*G, portClip(*G, q), 1, p.back, 0, 0); };
+		auto frame = [&](Rect q) {
+			for (Rect e : {Rect{q.l, q.t, q.r, q.t + 1}, Rect{q.l, q.b - 1, q.r, q.b}, Rect{q.l, q.t, q.l + 1, q.b}, Rect{q.r - 1, q.t, q.r, q.b}})
+				fillBox(*G, portClip(*G, e), 1, p.fore, 0, 0);
+		};
+		auto invert = [&](Rect q) { invertBox(*G, q); };
+		auto text = [&]() { return v.readString(v.send(o, "text")); };
+		const int fontSel = v.selectorId("font");
+		const int font = fontSel >= 0 && v.respondsTo(o, (uint16_t)fontSel) ? prop(v, o, "font") : p.font;
+		auto textBox = [&](const std::string &t, Rect q, int mode, int fnt, bool grey = false) {
+			drawText(*G, t, q.l, q.t, q.r - q.l, mode, fnt, p.fore, -1, grey);
+		};
 		switch (type) {
-		case 1: {
-			std::string t = v.readString(v.send(o, "text"));
-			int font = prop(v, o, "font");
-			fillBox(*G, r, 1, selected ? p.fore : p.back, 0, 0);
-			frameBox(*G, r, p.fore);
-			const Font *f = G->font(font);
-			if (f) drawText(*G, t, r.l, r.t + (r.b - r.t - f->height) / 2, r.r - r.l, 1, font, selected ? p.back : fg, -1);
+		case 1:   // button: erased and framed one pixel outside, text centred one pixel inside, grey when disabled
+			inset(r, -1, -1); erase(r); frame(r);
+			inset(r, 2, 2); textBox(text(), r, 1, font, !(state & 1));
+			inset(r, -1, -1);
 			break;
+		case 2:   // text
+			inset(r, -1, -1); erase(r);
+			inset(r, 1, 1); textBox(text(), r, (int16_t)prop(v, o, "mode"), font);
+			break;
+		case 3: {   // edit: erased inside, framed outside, text from the corner; the cursor is drawn when selected
+			erase(r);
+			inset(r, -1, -1); frame(r);
+			inset(r, 1, 1);
+			const std::string t = text();
+			textBox(t, r, 0, font);
+			if (state & 8) {
+				const Font *f = G->font(font);
+				int cur = std::clamp<int>(prop(v, o, "cursor"), 0, (int)t.size());
+				if (f) {
+					int x = r.l + G->textWidth(t.substr(0, cur), font);
+					invert(Rect{x, r.t, x + (cur < (int)t.size() ? f->charWidth((unsigned char)t[cur]) : 1), r.t + f->height});
+				}
+			}
+			return Value();
 		}
-		case 2:
-			drawText(*G, v.readString(v.send(o, "text")), r.l, r.t, r.r - r.l, (int16_t)prop(v, o, "mode"), prop(v, o, "font"), p.fore, -1);
-			break;
-		case 3: {
-			fillBox(*G, r, 1, p.back, 0, 0);
-			frameBox(*G, r, p.fore);
-			std::string t = v.readString(v.send(o, "text"));
-			drawText(*G, t, r.l + 2, r.t + 1, 0, 0, prop(v, o, "font"), p.fore, -1);
-			break;
-		}
-		case 4:
+		case 4:   // icon, framed when state 0x20
 			if (const View *vw = G->view(prop(v, o, "view"))) {
 				int l = prop(v, o, "loop"), c = prop(v, o, "cel");
 				if (l >= 0 && l < (int)vw->loops.size() && c >= 0 && c < (int)vw->loops[l].cels.size())
 					G->blitCel(vw->loops[l].cels[c], r.l, r.t, -1, false, true, prop(v, o, "view"));
 			}
-			break;
-		case 6: case 7: {
-			fillBox(*G, r, 1, p.back, 0, 0);
-			frameBox(*G, r, p.fore);
+			if (state & 0x20) frame(r);
+			return Value();
+		case 6: case 7: {   // selector list (scidhv 162d:0a62): up/down arrows in font 0, x chars per line, y lines
+			erase(r);
+			inset(r, -1, -1); frame(r);
+			textBox("\x18", r, 1, 0);
+			textBox("\x19", Rect{r.l, r.b - 10, r.r, r.b}, 1, 0);
+			inset(r, 0, 10); frame(r);
+			inset(r, 1, 1);
+			const Font *f = G->font(font);
+			const int lh = f ? f->height : 0, cols = prop(v, o, "x"), rows = prop(v, o, "y");
+			Value str = v.send(o, "text");
+			const Value cursor = v.send(o, "cursor");
+			Rect ln{r.l, r.t, r.r, r.t + lh};
+			for (int i = 0; i < rows; i++) {
+				erase(ln);
+				if (f && !str.isInt() && v.getByte(str, 0)) {
+					std::string s = v.readString(str);
+					if ((int)s.size() > cols) s.resize(std::max(0, cols));
+					int x = ln.l;
+					for (unsigned char c : s) { G->drawChar(*f, c, x, ln.t, p.fore); x += f->charWidth(c); }
+					if (cursor == str && type != 7) invert(ln);
+					str.off = (uint16_t)(str.off + cols);
+				}
+				ln.t += lh; ln.b += lh;
+			}
 			break;
 		}
-		default: break;
+		default: return Value();
 		}
+		if ((state & 8) && type != 6) frame(r);   // selected (edit, icon and type 6 excepted)
 		return Value();
 	});
-	vm.setKernel("HiliteControl", [](Vm &, int, Value *) { return Value(); });
+	// HiliteControl (scidhv 162d:06b0): types 1-5 invert their rectangle; called twice it puts the pixels back.
+	vm.setKernel("HiliteControl", [G](Vm &v, int, Value *a) {
+		Value o = a[0];
+		const Port &p = G->ports[G->curPort];
+		const int type = prop(v, o, "type");
+		if (type > 0 && type < 6)
+			invertBox(*G, Rect{prop(v, o, "nsLeft") + p.ox, prop(v, o, "nsTop") + p.oy, prop(v, o, "nsRight") + p.ox, prop(v, o, "nsBottom") + p.oy});
+		return Value();
+	});
 	// --- the game's menu bar (AddMenu / SetMenu / GetMenu / MenuSelect) ---
 	// Shown only while it is used: Esc, a click on the top 10 rows, or a menu shortcut key (F-keys, Ctrl-letters).
-	struct MItem { std::string text, accel; int code = 0, key = 0; bool enabled = true, sep = false; };
-	struct MMenu { std::string title; std::vector<MItem> items; };
-	auto menus = std::make_shared<std::vector<MMenu>>();
 	vm.setKernel("DrawMenuBar", [](Vm &, int, Value *) { return Value(); });
 	vm.setKernel("AddMenu", [menus](Vm &v, int argc, Value *a) {
 		if (argc < 2) return Value();
@@ -552,6 +753,8 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 		int result = 0;
 		int lastMx = -1, lastMy = -1;
 		fe->escToGame(true);
+		struct SoundHold { Graphics *g; bool on; ~SoundHold() { if (on) g->soundHold(false); } } soundHold{G, host && G->soundHold != nullptr};
+		if (soundHold.on) G->soundHold(true);   // online the bar holds the game's clock: no note left hanging
 		bool done = false;
 		while (!done) {
 			fe->pump();

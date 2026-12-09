@@ -129,15 +129,17 @@ void Graphics::drawTextInto(uint8_t *frame, const std::string &s, int x, int y, 
 	}
 }
 
-void Graphics::drawChar(const Font &f, int c, int x, int y, int color) {
+void Graphics::drawChar(const Font &f, int c, int x, int y, int color, bool grey) {
 	dirty = true;
 	int idx = c - f.first;
 	if (idx < 0 || idx >= (int)f.chars.size()) return;
 	const FontChar &ch = f.chars[idx];
 	for (int j = 0; j < ch.h; j++)
 		for (int i = 0; i < ch.w; i++) {
-			if (!(ch.rows[(size_t)j * ch.stride + i / 8] & (0x80 >> (i % 8)))) continue;
 			int sx = x + i, sy = y + j;
+			int bits = ch.rows[(size_t)j * ch.stride + i / 8];
+			if (grey) bits &= (sy & 1) ? 0xaa : 0x55;   // every other pixel, offset on odd screen rows
+			if (!(bits & (0x80 >> (i % 8)))) continue;
 			if (sx < 0 || sy < 0 || sx >= kScreenW || sy >= kScreenH) continue;
 			size_t o = (size_t)sy * kScreenW + sx;
 			screen[o] = bg[o] = (uint8_t)color;
@@ -321,10 +323,10 @@ void Graphics::drawBubble(uint8_t *frame, const CaptionInfo &c) {
 	const int back = c.back >= 0 ? c.back : nearest(248, 236, 156);
 	const int black = nearest(0, 0, 0);   // vColor 0
 
-	// Text size as TextSize gives it, then the dialog (+5 on each side, text at 5,5).
+	// Text size as TextSize gives it for Print's DText (width 100: the box keeps that width however short the text),
+	// then the dialog (+5 on each side, text at 5,5).
 	const std::vector<std::string> lines = wrapText(c.text, 100, fontNo);
-	int tw = 0;
-	for (const std::string &ln : lines) tw = std::max(tw, textWidth(ln, fontNo));
+	const int tw = 100;
 	const int th = (int)lines.size() * f->height;
 	const int w = tw + 10, h = th + 10;
 	int left = (320 - w) / 2, top = (190 - h) / 2, right = left + w, bottom = top + h;
@@ -397,25 +399,42 @@ void Graphics::drawBubble(uint8_t *frame, const CaptionInfo &c) {
 	}
 }
 
-// The interpreter's word wrap (TextSize / Display): words go on a line while it fits maxw; a line break ends a line.
+// Line breaking as the interpreters do it (scidhv 1a79:0129, SCIV256 19a8:00fb): a line ends at a newline (CR, LF,
+// CR LF or LF CR), or at the last space whose text before it fits; a line with no space breaks inside the word. The
+// space a line breaks at is dropped, one only. A newline at the very end adds no empty line; empty text has no lines.
 std::vector<std::string> Graphics::wrapText(const std::string &s, int maxw, int fontNo) {
 	std::vector<std::string> lines;
-	std::string cur, word;
-	auto wlen = [&](const std::string &t) { return textWidth(t, fontNo); };
-	auto flushWord = [&]() {
-		if (!cur.empty() && wlen(cur + word) > maxw) {
-			while (!cur.empty() && cur.back() == ' ') cur.pop_back();
-			lines.push_back(cur); cur.clear();
-			size_t k = word.find_first_not_of(' '); word = k == std::string::npos ? "" : word.substr(k);
+	auto width = [&](size_t from, size_t n) { return textWidth(s.substr(from, n), fontNo); };
+	size_t p = 0;
+	while (p < s.size()) {
+		const size_t start = p;
+		size_t n = 0, brk = 0, resume = start;   // brk: length of the line up to the last space that fit (0 = none yet)
+		for (;;) {
+			const char c = p < s.size() ? s[p] : '\0';
+			if (c == '\r' || c == '\n') {
+				if (c == '\r' && p + 1 < s.size() && s[p + 1] == '\n') p++;
+				else if (c == '\n' && p + 1 < s.size() && s[p + 1] == '\r' && !(p + 2 < s.size() && s[p + 2] == '\n')) p++;
+				if (brk && width(start, n) > maxw) { p = resume; n = brk; }
+				else p++;
+				break;
+			}
+			if (c == '\0') {
+				if (brk && width(start, n) > maxw) { p = resume; n = brk; }
+				break;
+			}
+			if (c == ' ') {
+				if (width(start, n) > maxw) { p = resume; n = brk; break; }
+				resume = p + 1; brk = n;
+			}
+			n++; p++;
+			if (!brk && width(start, n) > maxw) {
+				if (n > 1) n--;   // the interpreter would loop forever on one character wider than the line
+				p = resume + n;
+				break;
+			}
 		}
-		cur += word; word.clear();
-	};
-	for (char ch : s) {
-		if (ch == '\n') { flushWord(); lines.push_back(cur); cur.clear(); }
-		else if (ch == ' ') { word += ch; flushWord(); }
-		else word += ch;
+		lines.push_back(s.substr(start, n));
 	}
-	flushWord(); lines.push_back(cur);
 	return lines;
 }
 

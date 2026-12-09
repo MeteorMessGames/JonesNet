@@ -26,6 +26,6 @@ fi
 $CXX -std=gnu++17 -O2 $TESTDEF ${SERVERDEF:+"$SERVERDEF"} -Isrc -I"$SDL/include/SDL2" \
   src/resource.cpp src/decompress.cpp src/script.cpp src/vocab.cpp src/opcodes.cpp src/vm.cpp src/vm_state.cpp \
   src/kernels.cpp src/kernels_core.cpp src/gfx.cpp src/graphics.cpp src/gfx_kernels.cpp src/kernels_motion.cpp \
-  src/sound.cpp src/audio.cpp src/square_synth.cpp src/adlib_synth.cpp src/mt32_synth.cpp src/opl2.cpp src/sound_kernels.cpp src/kernels_save.cpp src/rules.cpp src/determinism.cpp src/log.cpp src/http.cpp src/netclient.cpp src/sha256.cpp src/audio_sdl.cpp src/sdl_frontend.cpp tools/jones_main.cpp tools/online_ui.cpp tools/skin.cpp tools/updater.cpp tools/update_ui.cpp "$OUT/crt_filter.o" "$OUT/crt_gpu.o" "$OUT/libmt32emu.a" \
+  src/sound.cpp src/audio.cpp src/square_synth.cpp src/adlib_synth.cpp src/mt32_synth.cpp src/opl2.cpp src/sound_kernels.cpp src/kernels_save.cpp src/rules.cpp src/determinism.cpp src/log.cpp src/http.cpp src/netclient.cpp src/sha256.cpp src/audio_sdl.cpp src/sdl_frontend.cpp src/sdl_ctl.cpp tools/jones_main.cpp tools/online_ui.cpp tools/skin.cpp tools/updater.cpp tools/update_ui.cpp "$OUT/crt_filter.o" "$OUT/crt_gpu.o" "$OUT/libmt32emu.a" \
   -L"$SDL/lib" -lmingw32 -lSDL2main -lSDL2 -lwinhttp -static-libgcc -static-libstdc++ -o "$OUT/jones.exe"
 cp "$SDL/bin/SDL2.dll" "$OUT/"

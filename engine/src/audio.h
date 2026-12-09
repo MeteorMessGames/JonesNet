@@ -108,6 +108,10 @@ public:
 	// --- digital speech (audio001.002) ---
 	// Returns the clip length in 60 Hz ticks, or 0 if the clip does not exist.
 	int speechPlay(int number);
+	// DoAudio 1 and 2 as audblast.drv: preload loads a clip and holds it at position 0 (fn4); play starts the preloaded
+	// clip without loading it again, or loads and starts another one (fn5).
+	int speechPreload(int number);
+	int speechStart(int number);
 	void speechStop();
 	void speechPause(bool on);
 	int speechPosition();                // ticks since start, -1 when not playing
@@ -124,14 +128,24 @@ public:
 	// Red-book track: found from a .cue/.bin image (JONES_CDCUE, next to the game files, or one level up).
 	bool cdAudioAvailable();
 
+	// Host screens (settings, chat) stop the game's clock, which would leave the synth holding its last notes: while
+	// paused (counted, so screens can nest) the output fades out in a few milliseconds and then stays silent without
+	// the synth or speech moving on; on resume it fades back in where it stopped. Audio only: the game never sees it.
+	void hostPause(bool on);
+
 	// --- host side (audio thread or offline renderer) ---
 	void render(int16_t *stereo, int frames);
 
 private:
+	void renderNow(int16_t *stereo, int frames);
+	static constexpr int kPauseFade = 882;   // 20 ms at 44.1 kHz
+	int _hostPause = 0, _fadeOut = 0, _fadeIn = 0;
 	struct Playing;
 	void advance(Playing &p);
 	int effVol(const Playing &p) const;
 	void refreshVolumes();
+	void sendVolumes();   // under the lock
+	bool _volumesDirty = false;   // a volume changed while host-paused: sent on resume
 	int _musicGain = 100, _sfxGain = 100, _speechGain = 100;
 	void dispatch(Playing &p, const MidiEvent &e);
 	void buildSongFor(Playing &p);
@@ -170,6 +184,7 @@ private:
 	size_t _speechPos = 0;               // in source samples
 	double _speechFrac = 0;
 	bool _speechOn = false, _speechPaused = false;
+	bool _speechHeld = false;                 // preloaded, not started: silent, position 0
 	int _speechRate = 11025, _speechVol = 127;
 	int _speechNum = -1;                      // number of the clip last started (for captions)
 	std::string _speechKey = "dac-sb";

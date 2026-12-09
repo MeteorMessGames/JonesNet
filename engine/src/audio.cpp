@@ -446,6 +446,15 @@ int SoundSystem::effVol(const Playing &p) const { return p.vol * (p.effect ? _sf
 
 void SoundSystem::refreshVolumes() {
 	std::lock_guard<std::mutex> lk(_mu);
+	// A volume slider on a host screen moves in many steps while the synth is not rendered: sent at once, a step's
+	// 16 controllers per sound piled up and overflowed the MT-32's MIDI queue on resume (the last levels and notes
+	// were lost and the music stayed quiet). Paused, only the newest levels go, once, on resume.
+	if (_hostPause > 0) { _volumesDirty = true; return; }
+	sendVolumes();
+}
+
+void SoundSystem::sendVolumes() {
+	_volumesDirty = false;
 	if (!_synth) return;
 	for (auto &sp : _sounds)
 		if (sp && sp->playing)
@@ -685,6 +694,7 @@ std::string SoundSystem::selectSpeech(const std::string &key0) {
 
 int SoundSystem::speechPlay(int number) {
 	_speechNum = number;
+	{ std::lock_guard<std::mutex> lk(_mu); _speechHeld = false; }
 	// All file reading happens before the lock is taken (only the game thread uses the maps), so a slow disk or CD
 	// image read never stalls the audio thread; the lock covers just the hand-over of the finished clip.
 	const bool silent = _rm.policy().speech == 0 && _rm.hasSet(0);   // floppy speech data: the floppy build has no speech
@@ -755,10 +765,31 @@ int SoundSystem::speechPlay(int number) {
 	return len;
 }
 
-void SoundSystem::speechStop() { std::lock_guard<std::mutex> lk(_mu); _speechOn = false; _speechVmOn = false; }
+int SoundSystem::speechPreload(int number) {
+	const int len = speechPlay(number);
+	std::lock_guard<std::mutex> lk(_mu);
+	_speechHeld = _speechOn || _speechVmOn;
+	return len;
+}
+
+int SoundSystem::speechStart(int number) {
+	{
+		std::lock_guard<std::mutex> lk(_mu);
+		if (_speechHeld && number == _speechNum) {
+			_speechHeld = false;
+			_speechPos = 0; _speechFrac = 0; _speechVmPos = 0; _speechPaused = false;
+			return _speechVmLen;
+		}
+		_speechHeld = false;
+	}
+	return speechPlay(number);
+}
+
+void SoundSystem::speechStop() { std::lock_guard<std::mutex> lk(_mu); _speechOn = false; _speechVmOn = false; _speechHeld = false; }
 void SoundSystem::speechPause(bool on) { std::lock_guard<std::mutex> lk(_mu); _speechPaused = on; }
 int SoundSystem::speechPosition() {
 	std::lock_guard<std::mutex> lk(_mu);
+	if (_speechHeld) return 0;   // preloaded: the driver reports 0 until it is played
 	if (_external) return _speechVmOn ? _speechVmPos : -1;   // the game's clock, not the audio device's
 	if (!_speechOn) return -1;
 	if (_cdMode) return (int)((int64_t)_speechPos * 60 / kSampleRate);
@@ -771,7 +802,7 @@ void SoundSystem::advanceTo(uint32_t tick) {
 		_vmTick++;
 		if (_timed) _timed->tickNow = _vmTick;
 		tickAll();
-		if (_speechVmOn && !_speechPaused && ++_speechVmPos >= _speechVmLen) _speechVmOn = false;
+		if (_speechVmOn && !_speechPaused && !_speechHeld && ++_speechVmPos >= _speechVmLen) _speechVmOn = false;
 	}
 }
 
@@ -817,8 +848,35 @@ void SoundSystem::assignVoices() {
 	_voicesSent = want;
 }
 
+void SoundSystem::hostPause(bool on) {
+	std::lock_guard<std::mutex> lk(_mu);
+	if (on) { if (_hostPause++ == 0) { _fadeOut = kPauseFade - _fadeIn; _fadeIn = 0; } }   // a fade-in under way turns round where it is
+	else if (_hostPause > 0 && --_hostPause == 0) { _fadeIn = kPauseFade - _fadeOut; _fadeOut = 0; if (_volumesDirty) sendVolumes(); }
+}
+
 void SoundSystem::render(int16_t *out, int frames) {
 	std::lock_guard<std::mutex> lk(_mu);
+	if (_hostPause > 0) {
+		std::fill(out, out + frames * 2, (int16_t)0);
+		int n = std::min(frames, _fadeOut);
+		if (n > 0) {
+			renderNow(out, n);
+			for (int i = 0; i < n; i++) {
+				int g = (_fadeOut - i) * 256 / kPauseFade;
+				out[2 * i] = (int16_t)(out[2 * i] * g >> 8); out[2 * i + 1] = (int16_t)(out[2 * i + 1] * g >> 8);
+			}
+			_fadeOut -= n;
+		}
+		return;
+	}
+	renderNow(out, frames);
+	for (int i = 0; i < frames && _fadeIn > 0; i++, _fadeIn--) {
+		int g = (kPauseFade - _fadeIn) * 256 / kPauseFade;
+		out[2 * i] = (int16_t)(out[2 * i] * g >> 8); out[2 * i + 1] = (int16_t)(out[2 * i + 1] * g >> 8);
+	}
+}
+
+void SoundSystem::renderNow(int16_t *out, int frames) {
 	std::fill(out, out + frames * 2, (int16_t)0);
 	const int perTick = kSampleRate / 60;   // 735 frames
 	int done = 0;
@@ -839,7 +897,9 @@ void SoundSystem::render(int16_t *out, int frames) {
 	int16_t *const mix = out;            // speech is mixed on its own and scaled by the master volume, then added
 	_speechBuf.assign((size_t)frames * 2, 0);
 	out = _speechBuf.data();
-	if (_speechOn && !_speechPaused && _cdMode) {
+	if (_speechHeld) {
+		// preloaded: silent until played
+	} else if (_speechOn && !_speechPaused && _cdMode) {
 		for (int i = 0; i < frames; i++) {
 			if ((_speechPos + 1) * 2 > _cdClip.size()) { _speechOn = false; break; }
 			int a = out[2 * i] + _cdClip[_speechPos * 2] * _speechVol * _speechGain / 12700, b = out[2 * i + 1] + _cdClip[_speechPos * 2 + 1] * _speechVol * _speechGain / 12700;
@@ -848,7 +908,10 @@ void SoundSystem::render(int16_t *out, int frames) {
 			_speechPos++;
 		}
 	} else if (_speechOn && !_speechPaused) {
-		double step = (double)_speechRate / kSampleRate;
+		// A Sound Blaster plays at 1,000,000 / (256 - time constant) Hz, and audblast.drv sends the time constant
+		// 256 - 1,000,000 / rate (rounded down): 11025 Hz comes out as 11111 Hz. The game times lines at the nominal rate.
+		const int playRate = _speechKey == "dac-sb" && _speechRate > 3906 ? 1000000 / (1000000 / _speechRate) : _speechRate;
+		double step = (double)playRate / kSampleRate;
 		if (_dacRate == 0) {
 			// Clean voice: linear interpolation up to 44.1 kHz and a gentle low-pass at the clip's own bandwidth, so the
 			// stair-steps and the hiss of 8-bit quantisation do not come through as scratchiness.
