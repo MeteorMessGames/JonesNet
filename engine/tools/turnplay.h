@@ -68,6 +68,18 @@ public:
 	bool live() const { return _mode == Live; }
 	// The player whose live moves the game is held for (after a second without them), or empty.
 	const std::string &waitingFor() const { return _waitingFor; }
+	// The line along the bottom of the picture about the turn being followed, or empty: who it is held for, the
+	// countdown to a stand-in bot when they lost their connection, and that a bot (run by the server) plays for them.
+	std::string noticeLine() const {
+		if (_mode != Replay || !_liveWatch || _names.empty()) return std::string();
+		const std::string who = _names[_seg % _names.size()];
+		if (_sBot) return who + " IS AWAY: A BOT IS PLAYING";
+		if (_waitingFor.empty()) return std::string();
+		int left = _sLeft;
+		if (left < 0) return "WAITING FOR " + _waitingFor + " ...";
+		left -= (int)((SDL_GetTicks64() - _sAt) / 1000);
+		return who + " LOST CONNECTION - BOT IN " + std::to_string(std::max(0, left));
+	}
 
 	// F1 in an online game: every player's goals and how far along they are, one player per page.
 	void showStats() {
@@ -90,8 +102,25 @@ public:
 	// For the test control channel's "status": where the online timeline is.
 	std::string ctlStatus() {
 		static const char *names[] = {"none", "setup", "replay", "live", "waiting", "resume"};
-		return "online=" + std::to_string(_gid) + " mode=" + names[_mode] + " turn=" + std::to_string(_seg + 1) + " turns=" + std::to_string(_hist.size()) +
+		std::string st = "online=" + std::to_string(_gid) + " mode=" + names[_mode] + " turn=" + std::to_string(_seg + 1) + " turns=" + std::to_string(_hist.size()) +
 		       " seat=" + std::to_string(_my) + " turnseat=" + std::to_string(_names.empty() ? 0 : (int)(_seg % _names.size()));
+		if (_vm) {   // what a bot driving this client needs (server/standin.py): text box, the player's job, cash and place
+			int works = -1, cash = -1, enrolled = -1;
+			Value p = _vm->global(302);
+			if (!p.isZero()) try { works = _vm->send(p, "worksAt").s(); cash = _vm->send(p, "cash").s(); enrolled = _vm->send(p, "enrollments").s(); } catch (const VmError &) {}
+			st += " box=" + std::string(_vm->global(506).isZero() ? "0" : "1") + " works=" + std::to_string(works) + " cash=" + std::to_string(cash) + " place=" + std::to_string(_vm->global(457).s()) +
+			      " hours=" + std::to_string(_vm->global(323).s()) + " enrolled=" + std::to_string(enrolled);   // hours of the week used (60 ends it)
+			if (getenv("JONES_STATUS_PLAYER") && !p.isZero()) {   // debugging: every property of the active player, by name
+				Obj *o = _vm->objectAt(p);
+				Obj *c = o ? _vm->classByNumber(o->props[0].off) : nullptr;
+				if (o && c) for (size_t i = 4; i < o->props.size() && i < c->def->propSelectors.size(); i++) {
+					uint16_t id = c->def->propSelectors[i];
+					st += " p." + (id < _vm->selectorNames().size() ? _vm->selectorNames()[id] : std::to_string(id)) + "=" + std::to_string(o->props[i].s());
+				}
+				for (int i = 0; i < 700; i++) { Value v = _vm->global(i); if (v.seg == 0) st += " g" + std::to_string(i) + "=" + std::to_string(v.s()); }
+			}
+		}
+		return st;
 	}
 	// Tab while watching a move: play the rest of it at full speed.
 	void skip() { if (_mode == Replay && _watch && !_liveWatch) { _skip = true; _fast = true; _fe.setTurbo(true); if (_h.mute) _h.mute(true); } }
@@ -167,11 +196,17 @@ private:
 	int _inN = 0;
 	bool _inFinished = false, _inRestart = false, _inCaught = false;
 	bool _liveWatch = false;    // the segment is being followed from the stream (a placeholder sits in _hist[_seg])
+	// The seat being followed, from the game view that comes with each event reply: a server-run stand-in bot plays it
+	// (_sBot), or seconds left before one does (_sLeft, -1: not counting down) as of _sAt.
+	std::atomic<bool> _sBot{false};
+	std::atomic<int> _sLeft{-1};
+	std::atomic<uint64_t> _sAt{0};
 	bool _realtime = false;     // never fast-forward this segment
 
 	void startIn() {
 		stopIn();
 		{ std::lock_guard<std::mutex> l(_inMu); _inEv.clear(); _inMv.clear(); _inHorizon = -1; _inN = 0; _inFinished = _inRestart = _inCaught = false; _inLast = segStart(_seg); }
+		_sBot = false; _sLeft = -1;
 		_inRun = true;
 		_inTh = std::thread([this, net = _net, gid = _gid, turn = (int)_seg]() mutable {
 			int since = 0;
@@ -198,11 +233,23 @@ private:
 						_inN++;
 					} else if ((k == "turn" || k == "done" || k == "skip") && (int)d["seq"].num(-1) > turn) _inFinished = true;
 				}
+				standinInfo(r.json["game"], (size_t)turn % _names.size());
 				_inCaught = true;
 			}
 		});
 	}
 	void stopIn() { _inRun = false; if (_inTh.joinable()) _inTh.join(); }
+
+	void standinInfo(const Json &g, size_t seat) {
+		const Json &s = g["seats"][seat];
+		if (s.isNull()) return;
+		const bool bot = s["standin"].boolean();
+		const int away = s["away_for"].num(0), wait = g["standin_wait"].num(60);
+		_sLeft = !bot && away >= 10 ? std::max(0, wait - away) : -1;   // every connected client polls every few seconds
+		_sAt = SDL_GetTicks64();
+		if (bot != _sBot) LOGI("online %d: %s", _gid, (_names[seat] + (bot ? " is away: a stand-in bot plays for them" : " is back")).c_str());
+		_sBot = bot;
+	}
 
 	// Moves what the stream delivered into the placeholder; blocks (keeping the window alive) until the stream covers `poll`.
 	void livePull(long poll) {
@@ -243,8 +290,14 @@ private:
 		_waitingFor.clear();
 		if (_h.mute) _h.mute(_fast);
 	}
+	std::string _shownNotice;
 	void holdNotice(uint64_t t0) {
-		if (!_waitingFor.empty() || SDL_GetTicks64() - t0 < 1000) return;
+		if (!_waitingFor.empty()) {   // held: the countdown and the stand-in news change the line on a picture that stands still
+			std::string n = noticeLine();
+			if (n != _shownNotice) { _shownNotice = n; if (_h.present) _h.present(); }
+			return;
+		}
+		if (SDL_GetTicks64() - t0 < 1000) return;
 		_waitingFor = _names[_seg % _names.size()];
 		LOGI("online %d: waiting for %s's moves", _gid, _waitingFor.c_str());
 		if (_h.mute) _h.mute(true);   // the game's clock stands still: the music would hang on its last notes
@@ -636,7 +689,7 @@ private:
 			if (_skipRest && !_h.watchAll) _watch = false;   // "Skip to my turn" was chosen for the moves since my last turn
 			_watchTotal = 0; _watchIdx = 0;   // this move's place among the ones being shown: "1 of 2"
 			if (_watch) for (size_t k = std::max(_names.size(), (_h.watchAll || !had) ? _names.size() : lastMine + 1); k < _hist.size(); k++) { _watchTotal++; if (k <= _seg) _watchIdx++; }
-			if (verifyRun()) _watch = false;
+			if (verifyRun() || getenv("JONES_STANDIN")) _watch = false;   // the replay check and a stand-in bot's client watch nothing
 			if (_seg < _names.size()) _watch = false;   // goal setting: never replay the choosing, the chosen levels are shown on your own goal screen
 			if (_watch && _seg >= _names.size() && recap(seat) == false) { _watch = false; if (!_h.watchAll) _skipRest = true; }   // the recap is always shown before a move
 			_fast = !_watch;
@@ -650,6 +703,7 @@ private:
 			if ((int)seat == _my) verifyExit(0, "ok, " + std::to_string(_hist.size()) + " turns replayed exactly");
 			verifyExit(1, "FAILED: every turn replayed, but turn " + std::to_string(_seg + 1) + " is not this seat's");
 		}
+		if ((int)seat == _my && fetch() && _seg < _hist.size()) { enterMode(); return; }   // played meanwhile (while I caught up): replay it
 		if ((int)seat == _my) _skipRest = false;   // my own turn: the next round's moves are shown again (not while waiting for an opponent's move: "Skip to my turn" still holds for it)
 		if ((int)seat == _my && loadPartial()) {
 			_mode = Resume;
@@ -861,6 +915,14 @@ private:
 		if (_mode == Replay && _liveWatch) waitFinished();
 		if (_mode == Live) stopOut();
 		std::string h = digest();
+		if (const char *dump = getenv("JONES_DUMP_GLOBALS")) {   // debugging a replay mismatch: the numbers the digest covers, per turn
+			if (FILE *f = fopen(dump, "a")) {
+				fprintf(f, "turn %zu poll %ld:", _seg + 1, poll);
+				for (int i = 0; i < 700; i++) { Value v = _vm->global(i); if (v.seg == 0) fprintf(f, " %d=%u", i, (unsigned)v.off); }
+				fprintf(f, "\n");
+				fclose(f);
+			}
+		}
 		if (_mode == Replay) {
 			Seg &s = _hist[_seg];
 			if (_watch) LOGI("online %d: replay of turn %zu kept %ld polls at normal speed for dialogue", _gid, _seg + 1, _held);

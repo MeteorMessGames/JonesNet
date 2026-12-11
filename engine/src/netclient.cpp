@@ -12,6 +12,7 @@ NetReply NetClient::call(const std::string &method, const std::string &path, con
 	rq.timeoutMs = timeoutMs;
 	rq.headers.push_back({"Content-Type", "application/json"});
 	rq.headers.push_back({"X-Jones-Build", std::to_string(JONES_BUILD)});
+	if (const char *k = getenv("JONES_STANDIN_KEY")) rq.headers.push_back({"X-Jones-Standin", k});   // a stand-in bot's client, run by the server
 	if (_base.empty()) { NetReply r; r.message = "no server is set (server= in jones.cfg)"; return r; }
 	if (!_token.empty()) rq.headers.push_back({"Authorization", "Bearer " + _token});
 	if (path.compare(0, 7, "/games/") == 0) {   // live games: every call about the game carries its play token

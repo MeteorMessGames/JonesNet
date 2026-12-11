@@ -10,7 +10,7 @@
 #define JONES_VERSION_MINOR 7
 #endif
 #ifndef JONES_VERSION_PATCH
-#define JONES_VERSION_PATCH 4
+#define JONES_VERSION_PATCH 5
 #endif
 #define JONES_REPLAY_REV 4   // 2: DrawPic shows the picture at the next Animate with its transition (the clock runs on through it)
                              // 3: TextSize measures as the interpreter (192 when no width, a given width kept)

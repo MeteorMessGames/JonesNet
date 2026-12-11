@@ -636,7 +636,7 @@ int main(int argc, char **argv) {
 						hk.redraw = [forceRedraw]() { *forceRedraw = true; };
 						// The line along the bottom of the picture: who the game is held for, else a new chat message.
 						auto noticeLine = [&]() -> std::string {
-							if (turnPlay && !turnPlay->waitingFor().empty()) return "WAITING FOR " + turnPlay->waitingFor() + " ...";
+							if (turnPlay) { std::string n = turnPlay->noticeLine(); if (!n.empty()) return n; }
 							std::string t = chat ? chat->toast() : std::string();
 							if (t.empty()) return t;
 							if (t.size() > 40) t = t.substr(0, 39) + "~";

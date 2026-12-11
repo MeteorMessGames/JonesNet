@@ -7,6 +7,7 @@
 #   tools/jctl.sh waitlog DIR REGEX [SECONDS] until a line of DIR/jones.log matches
 #   tools/jctl.sh status DIR | menu DIR       shorthands
 #   tools/jctl.sh stop DIR                    quit the client (killed if it does not close)
+#   tools/jctl.sh kill DIR                    kill it at once (SIGKILL: as a crash or a lost connection looks to the server)
 # Commands: click/down/up/move X Y [r|m] (game coordinates), key NAME (Return, Escape, Up, F2, ctrl+s ...), text STRING,
 # pad a|b|start|dpup..., pad hold|release BUTTON, pad axis leftx|lefty VALUE, menu, pick TEXT|N, status, shot FILE.png, quit.
 # JCTL_VIDEO=x11 shows a real window instead (needs DISPLAY).
@@ -64,6 +65,11 @@ waitlog)
 		[ "$(date +%s)" -ge "$end" ] && { echo "timeout"; exit 1; }
 		sleep 0.25
 	done ;;
+kill)   # a crash or a cut cable: no goodbye to the server
+	running && kill -9 "$(cat "$D/pid")"
+	[ -f "$D/holder" ] && kill "$(cat "$D/holder")" 2>/dev/null
+	rm -f "$D/pid" "$D/holder"
+	echo killed ;;
 stop)
 	if running; then
 		pid=$(cat "$D/pid")
