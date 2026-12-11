@@ -292,20 +292,53 @@ See RESUME.md: SdlFrontend::sendingScreen shows the Socket City computer (built 
 - Test switch `JONES_TEST_RECONNECT=wait|bot|over` shows it at start with sample text.
 - To come (stand-in plan below): shown at start when jones.cfg has `livegame=<id>` and that live game is still on.
 
-## Live disconnects: stand-in bot (planned 2026-12-09, live games only)
-- Today: a dropped live player leaves the others on "WAITING FOR X" forever; nothing times out; `/skip` is never
-  called and a `skip` turn makes clients refuse the game. Reconnecting already resumes a half-played turn from the
-  server's `live` events (`TurnPlay::loadPartial`).
-- Plan: the server marks a seat silent for 60 s (`seats.last_seen`, refreshed by every client's `/events`
-  long-poll) and picks a "driver": the lowest other online seat whose client is new enough (`seats.client_build`).
-  The driver's client, already following the turn live and stopped at the stream's last poll, takes over there
-  (as `goLive` continues a resumed turn), plays with a worker bot and uploads the turn for the dropped seat. It
-  plays that seat's later turns too, until the player reconnects. Every client replays bot turns like any other,
-  so no kernel change and no replay-rules bump.
-- Worker bot: reads globals and object properties only. Player: `worksAt`, `wage`, `cash`, `rentOwed`; global 457 =
-  the place the marker is at, 502 = the open dialog. Places 0-12 are `Place` objects (room1.sc; click
-  `keyMouseX/keyMouseY`). Buttons by name: `workButton`, `exitButton`, `doneButton`, `relaxButton`; employers are
-  `WButton`s in employment.sc, jobs `JobDItem`, rent `payRent`. Get a job, work, pay rent, let the week end.
+## Live disconnects: stand-in bots run by the server (2026-12-09, live games only)
+- A live player silent for 60 s (`seats.last_seen`, refreshed by every client's `/events` long-poll; `--reconnect-wait`)
+  on their own turn gets a stand-in: `service.standin_sweep` (run from `/events`) sets `seats.standin` and sends event
+  `standin {seat, bot}`. Only when the server runs bots (`service.STANDIN_KEY` set). The seat keeps its bot turn after
+  turn until the player's own client shakes hands again: `handshake` clears it, and the new play token kills the
+  bot's. The player's client then resumes a half-played turn from the streamed moves (`loadPartial`).
+- `server/standin.py` (a thread in jonesd): for each marked seat a headless client (`standin/jones` and
+  `standin/jonescd` next to jonesd.py, or `--standin-client/--standin-game`; work folders in `data/standin`), logged in
+  with a session made for the away player, `JONES_STANDIN_KEY` sent as `X-Jones-Standin` on the handshake (refused
+  409 `no_standin` for an unmarked seat), `JONES_STANDIN=1` (watches nothing). A Python bot drives it through the
+  control channel: `status` (now with `box`, `works`, `cash`, `place`) and `move`/`click`, every 0.75 s on its own
+  live turn: goal screen NEXT; Employment Office, employers Monolith, Z-Mart, Factory, Black's (rows 83 + 8n), first
+  job (104,97); then the workplace (board places below) and WORK until it stops paying; text boxes clicked away after
+  2 s; DONE on anything else; stuck 30 decisions: leave. Turns it posts carry `summary.bot`.
+- Bot plan per turn (2026-12-09): eat once at Monolith (Fries, 184,120) with $100+; two classes at Hi-Tech U while
+  hours <= 42 (`hours` = global 323, the turn ends at 60, a class takes 6): click the bottom book (180,143); if no
+  hours go by, the course is done/none: ENROLL (194,156) with $150+, Yes (180,103) in "Enroll for $n?", then the
+  bottom book is the next course (Jr. College, then Academic); the rest of the week at work. `enrolled` in status
+  = p.enrollments, a count (stays 1 after a course ends: not "in a class"). Not yet: rent, bank, better jobs, clothes.
+  `JONES_STATUS_PLAYER=1` adds every player property (p.name=) and numeric global (gN=) to `status`.
+- ctl replies end "done N"; standin.Client.cmd keeps a partial read and takes the newest reply (a late one had
+  answered the next command: the bot saw the wrong status and its stuck guard never fired).
+- Board places (global 457, `worksAt`; 0 = no job, same number as the Low Cost Apartment): 0 Low Cost (160,17), 1 Rent
+  (104,17), 2 Security (28,20), 3 Black's (44,80), 4 Bank (20,120), 5 Factory (24,180), 6 Employment (98,167), 7 Hi-Tech
+  (220,167), 8 Socket City (276,167), 9 QT (276,103), 10 Monolith (284,57), 11 Z-Mart (284,17), 12 Pawn (220,17).
+  Dialogs: `lowcost` (home), `weekend` (week start), `employment`, `<x>Jobs` (an employer's list), `fastFood` (Monolith).
+- The stand-in client must play with the players' speech setting (default): `speech=dac-sb` replayed a turn
+  differently (speech line lengths are waited on). `music=speaker` is fine and cheap.
+- Clients following a turn read `standin`/`away_for` from the game view: "X LOST CONNECTION - BOT IN 42" (from 10 s
+  silent), "X IS AWAY: A BOT IS PLAYING"; the held picture is redrawn when the line changes. A client about to play
+  its own turn first fetches turns played meanwhile (a rejoining player who sat on a recap card had taken a turn the
+  bot already played as its own).
+- Test network: `testnet.py start DIR --reconnect-wait 20` runs bots with the local build; `testnet.py autoplay FOLDER
+  SEAT` plays a jctl client's own turns with the same bot; `jctl.sh kill DIR` = a crash. Tested 3 players: seat 2
+  killed mid-turn -> bot client after 20 s resumed the turn from the stream, played turns 5 and 8, others followed
+  exactly; seat 2 restarted -> seat back at once, bot stopped, seat 2 played turn 11.
+- First try (dropped at the user's word): the bot ran inside another player's client (a "driver" seat).
+- On the Pi (2026-12-09): `~/jones-server/standin/` holds `jones` (built there from `src/engine`, Release, aarch64),
+  `jonescd/` and `cd/Jones.cue` + `Jones.bin` (the disc image, 400 MB). jonesd finds them by itself (no unit change)
+  and logs "stand-in bots: client ...". Work folders: `data/standin/g<id>-seat<n>` (the unit can only write data/).
+  Server code before this: `~/jones-server/backups/code-0.7.4`. Restart = kill the process (systemd restarts it).
+- Replay check on the Pi build: both golden games pass, but only with the disc image. Without it the client speaks
+  with Sound Blaster speech, a line lasts another number of ticks (global 564 = the length proc0_18 returns, script
+  108) and the game waits on it: turn 3 of rules4 differed. Not the CPU: -fsigned-char and -ffp-contract=off changed
+  nothing. `JONES_DUMP_GLOBALS=file` appends every turn's numeric globals (diff two runs to find the first change).
+- OPEN: the same holds between players. Speech device (CD audio vs dac-*) or a missing disc image changes the waits,
+  so such players' online games go out of step. Needs a fix (e.g. online games take line lengths from one source).
 
 ## Sound Blaster speech timing (audblast.drv, 2026-12-09, replay rules 4)
 - Interpreter DoAudio (scidhv 232c:00eb, missed by Ghidra; jump table at 232c:0207): 1 preload loads the clip
