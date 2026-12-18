@@ -54,6 +54,54 @@ std::vector<int> seatAvatars(const Json &seats) {
 	return out;
 }
 
+int reconnectOffer(SdlFrontend &fe, const Json &view, const std::function<NetReply()> &fetch) {
+	Json g = view;
+	uint64_t fetched = SDL_GetTicks64(), lastTry = fetched;
+	bool over = false;
+	auto up = [](std::string t) { for (auto &c : t) c = (char)toupper((unsigned char)c); return t; };
+	int r = fe.reconnectScreen([&](SdlFrontend::ReconnectState &st) {
+		uint64_t now = SDL_GetTicks64();
+		if (fetch && now - lastTry >= 3000) {   // the seats change as the others play on
+			lastTry = now;
+			NetReply n = fetch();
+			if (n.ok) { g = n.json; fetched = now; }
+		}
+		over = g["status"].str() == "done";
+		const int my = g["my_seat"].num(-1), turn = g["turn_seat"].num(-1), wait = g["standin_wait"].num(60);
+		const Json &seats = g["seats"];
+		const Json &me = seats[(size_t)std::max(0, my)];
+		std::vector<std::string> others;
+		for (size_t i = 0; i < seats.size(); i++) if ((int)i != my) others.push_back(up(seats[i]["name"].str()));
+		std::string with;
+		for (size_t i = 0; i < others.size(); i++) with += (i ? (i + 1 == others.size() ? " AND " : ", ") : "") + others[i];
+		auto line = [&](const std::string &tail) {   // with the others' names when it fits on the screen (50 letters)
+			std::string l = "YOUR LIVE GAME WITH " + with + " " + tail;
+			return l.size() <= 50 && !with.empty() ? l : "YOUR LIVE GAME " + tail;
+		};
+		if (over) {
+			st.glass1 = "GAME"; st.glass2 = "OVER";
+			st.line = line("HAS ENDED");
+			st.sub = "IT FINISHED WHILE YOU WERE AWAY";
+			st.buttons = {"CONTINUE"};
+			return;
+		}
+		st.line = line("IS STILL ON");
+		st.buttons = {"RECONNECT", "NOT NOW"};
+		if (me["standin"].boolean()) {
+			st.glass1 = "AUTO"; st.glass2 = "PILOT";   // (short words: the glass text is sized to the longest)
+			st.sub = "A BOT IS PLAYING FOR YOU UNTIL YOU COME BACK";
+			return;
+		}
+		st.glass1 = "SIGNAL"; st.glass2 = "LOST";
+		if (turn == my) {
+			int left = std::max(0, wait - (int)me["away_for"].num(0) - (int)((now - fetched) / 1000));
+			st.sub = left > 0 ? "YOUR PLACE IS HELD FOR " + std::to_string(left) + " MORE SECONDS" : "A BOT IS ABOUT TO PLAY FOR YOU";
+		} else st.sub = "IF YOU ARE NOT BACK BY YOUR TURN, A BOT PLAYS IT";
+	});
+	if (over) return 2;
+	return r == 0 ? 0 : 1;   // Esc: the last button, not now
+}
+
 void onlineMenu(SdlFrontend &fe, OnlineSession &s, const std::function<void()> &persist) {
 	Page pg{fe};
 	NetClient &net = s.net;

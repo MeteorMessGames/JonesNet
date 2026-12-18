@@ -121,11 +121,11 @@ void SdlFrontend::setSkin(const SkinImage &board, const SkinImage avatars[4]) {
 	for (int i = 0; i < 4; i++) _av[i] = makeTexture(avatars[i]);
 }
 
-void SdlFrontend::setComputer(const SkinImage &im) {
+void SdlFrontend::setComputer(const SkinImage &im, bool smooth) {
 	if (_computer) { SDL_DestroyTexture(_computer); _computer = nullptr; }
 	const char *old = SDL_GetHint(SDL_HINT_RENDER_SCALE_QUALITY);
 	std::string keep = old ? old : "";
-	SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");   // this picture is upscaled smoothly
+	SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, smooth ? "linear" : "nearest");   // smooth: a picture made big beforehand; else the game's pixels, kept sharp
 	_computer = makeTexture(im);
 	SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, keep.empty() ? "nearest" : keep.c_str());
 	_compW = im.w; _compH = im.h;
@@ -176,7 +176,7 @@ void SdlFrontend::sendingScreen(const std::function<bool()> &done, int minMs) {
 		SDL_Color glow{20, 110, 50, 255}, ink{93, 255, 138, 255};
 		drawText(_ren, tx + 1, ty + 1, l1, sc, glow); drawText(_ren, tx, ty, l1, sc, ink);
 		drawText(_ren, tx + 1, ty + 7 * sc + 11, l2, sc, glow); drawText(_ren, tx, ty + 7 * sc + 10, l2, sc, ink);
-		SDL_RenderPresent(_ren);
+		show();
 		SDL_Delay(16);
 	}
 	restoreLogical(prevW, prevH);
@@ -258,7 +258,7 @@ bool SdlFrontend::computerScreen(const std::function<bool(ComputerState &)> &ste
 			SDL_Color tc = tealButton(_ren, cancelB, hover);
 			centerText(_ren, cancelB.x + cancelB.w / 2, cancelB.y + 10, "CANCEL", 2, tc);
 		}
-		SDL_RenderPresent(_ren);
+		show();
 		SDL_Delay(16);
 	}
 	restoreLogical(prevW, prevH);
@@ -352,7 +352,7 @@ int SdlFrontend::reconnectScreen(const std::function<void(ReconnectState &)> &re
 			SDL_Color tc = tealButton(_ren, btn[i], i == sel);
 			centerText(_ren, btn[i].x + btn[i].w / 2, btn[i].y + 13, st.buttons[i], 2, tc);
 		}
-		SDL_RenderPresent(_ren);
+		show();
 		SDL_Delay(16);
 	}
 	restoreLogical(prevW, prevH);
@@ -453,7 +453,7 @@ void SdlFrontend::newspaper(const std::vector<Edition> &editions) {
 		SDL_Color tc = tealButton(_ren, okB, true);
 		if (hover) frame(_ren, SDL_Rect{okB.x - 3, okB.y - 3, okB.w + 6, okB.h + 6}, newsInk, 2);
 		centerText(_ren, okB.x + okB.w / 2, okB.y + 10, "CONTINUE", 2, tc);
-		SDL_RenderPresent(_ren);
+		show();
 		SDL_Delay(16);
 	}
 	restoreLogical(prevW, prevH);
@@ -670,7 +670,7 @@ void SdlFrontend::menu(const std::string &title, const std::function<void(std::v
 				if (side) bx += w + 14; else y += bh + 10;
 			}
 			centerText(_ren, panel.x + panel.w / 2, panel.y + panel.h - 28, "ARROWS PICK  ENTER OK  ESC BACK", 2, kGrey);
-			SDL_RenderPresent(_ren);
+			show();
 			SDL_Delay(16);
 			continue;
 		}
@@ -743,7 +743,7 @@ void SdlFrontend::menu(const std::string &title, const std::function<void(std::v
 			bool onMeter = sel < (int)vis.size() && rows[vis[sel]].meter >= 0;
 			if (onMeter) boldText(_ren, panel.x + 24, panel.y + panel.h - 22, "DRAG THE BAR   ARROWS OR A / D: 1%   HOLD TO SPEED UP   ESC BACK", 1, kGrey);
 			else centerText(_ren, panel.x + panel.w / 2, panel.y + panel.h - 24, "UP/DOWN SELECT  ENTER CHOOSE  ESC BACK", 2, kGrey);
-			SDL_RenderPresent(_ren);
+			show();
 			SDL_Delay(16);
 			continue;
 		}
@@ -781,7 +781,7 @@ void SdlFrontend::menu(const std::string &title, const std::function<void(std::v
 		if (scroll > 0) drawText(_ren, W - left - 60, 56, "MORE ^", 1, SDL_Color{255, 220, 120, 255});
 		if (scroll + visible < (int)vis.size()) drawText(_ren, W - left - 60, panel.y + panel.h - 24, "MORE v", 1, SDL_Color{255, 220, 120, 255});
 		drawText(_ren, left, panel.y + panel.h - 24, "UP/DOWN SELECT  ENTER/CLICK CHANGE  ESC CLOSE", 1, SDL_Color{170, 180, 210, 255});
-		SDL_RenderPresent(_ren);
+		show();
 		SDL_Delay(16);
 	}
 	applyLogicalSize();
@@ -836,7 +836,7 @@ int SdlFrontend::pickAvatar(const std::string &title, int current) {
 		centerText(_ren, okB.x + okB.w / 2, okB.y + 7, "CHOOSE", 2, tealButton(_ren, okB, true));
 		centerText(_ren, cancelB.x + cancelB.w / 2, cancelB.y + 7, "CANCEL", 2, tealButton(_ren, cancelB, false));
 		centerText(_ren, panel.x + panel.w / 2, panel.y + panel.h - 26, "ARROWS PICK  ENTER CHOOSE  ESC CANCEL", 2, kGrey);
-		SDL_RenderPresent(_ren);
+		show();
 		SDL_Delay(16);
 	}
 	restoreLogical(prevW, prevH);
@@ -929,7 +929,7 @@ bool SdlFrontend::prompt(const std::string &title, const std::string &label, std
 			drawText(_ren, box.x + 8, box.y + 6, shown, 2, SDL_Color{240, 240, 240, 255});
 			drawText(_ren, 60, 272, "ENTER OK   ESC CANCEL", 1, SDL_Color{170, 180, 210, 255});
 		}
-		SDL_RenderPresent(_ren);
+		show();
 		SDL_Delay(16);
 	}
 	SDL_StopTextInput();
@@ -948,8 +948,6 @@ void SdlFrontend::present(const uint8_t *screen, const Palette &pal) {
 	uint32_t lut[256];
 	for (int i = 0; i < 256; i++) lut[i] = 0xff000000u | (pal.r[i] << 16) | (pal.g[i] << 8) | pal.b[i];
 	for (size_t i = 0; i < _rgb.size(); i++) _rgb[i] = lut[screen[i]];
-	if (_rec && (SDL_GetTicks64() / 500) % 2 == 0)   // blinking red square: a test-build recording is running
-		for (int y = 3; y < 10; y++) for (int x = 3; x < 10; x++) _rgb[y * kScreenW + x] = 0xffff0000u;
 	SDL_UpdateTexture(_tex, nullptr, _rgb.data(), kScreenW * 4);
 	presentCrt();
 }
@@ -1029,7 +1027,7 @@ void SdlFrontend::presentCrt() {
 	SDL_SetRenderDrawColor(_ren, 0, 0, 0, 255);
 	SDL_RenderClear(_ren);
 	SDL_RenderCopy(_ren, t, nullptr, nullptr);
-	SDL_RenderPresent(_ren);
+	show();
 }
 
 void SdlFrontend::toGame(int wx, int wy, int &gx, int &gy) const {
@@ -1098,9 +1096,9 @@ void SdlFrontend::pump() {
 			if (_gameMenu && (ev.key.keysym.mod & KMOD_CTRL) && ev.key.keysym.sym >= SDLK_a && ev.key.keysym.sym <= SDLK_z) {   // Ctrl-letter shortcuts of the game's menus
 				e.type = 4; e.message = ev.key.keysym.sym - SDLK_a + 1; e.x = _mx; e.y = _my; _queue.push_back(e); break;
 			}
-#ifdef JONES_TEST_BUILD
 			if (_hotkey && _captureF1 && ev.key.keysym.sym == SDLK_F1) { _hotkey(1); break; }   // online games: F1 = everyone's goals and stats
-			if (_hotkey && ev.key.keysym.sym == SDLK_F10) { _hotkey(10); break; }   // F10 = record gameplay (test builds only)
+#ifdef JONES_TEST_BUILD
+			if (ev.key.keysym.sym == SDLK_F10) break;   // F10 = the recorder (setF10), never the game's
 #endif
 			if (_hotkey && !_gameMenu && ev.key.keysym.sym >= SDLK_F5 && ev.key.keysym.sym <= SDLK_F9) { _hotkey(ev.key.keysym.sym - SDLK_F5 + 5); break; }
 			int k = sciKey(ev.key);
@@ -1193,11 +1191,55 @@ bool SdlFrontend::pollEvent(InputEvent &out) {
 		out = InputEvent();
 		bool have = _source(_polls, out, _mx, _my);
 		if (_tap) _tap(_polls, have ? &out : nullptr, _mx, _my);
+		if (_recTap) _recTap(_polls, have ? &out : nullptr, _mx, _my);
 		return have;
 	}
-	if (!_queue.empty()) { out = _queue.front(); _queue.erase(_queue.begin()); if (_tap) _tap(_polls, &out, _mx, _my); return true; }
-	if (_tap) _tap(_polls, nullptr, _mx, _my);
-	return false;
+	const bool have = !_queue.empty();
+	if (have) { out = _queue.front(); _queue.erase(_queue.begin()); }
+	if (_tap) _tap(_polls, have ? &out : nullptr, _mx, _my);
+	if (_recTap) _recTap(_polls, have ? &out : nullptr, _mx, _my);
+	return have;
+}
+
+void SdlFrontend::show() {
+	if (_frameTap && SDL_GetTicks64() - _lastGrab >= (uint64_t)_frameEvery) {
+		_lastGrab = SDL_GetTicks64();
+		int w = 0, h = 0;
+		SDL_GetRendererOutputSize(_ren, &w, &h);
+		if (w > 0 && h > 0) {
+			_grab.resize((size_t)w * h);
+			if (SDL_RenderReadPixels(_ren, nullptr, SDL_PIXELFORMAT_ARGB8888, _grab.data(), w * 4) == 0) _frameTap(_grab.data(), w, h);
+		}
+	}
+	if (_rec && (SDL_GetTicks64() / 500) % 2 == 0) {   // test-build recorder running: blinking red square, top left
+		int w = 0, h = 0;
+		SDL_GetRendererOutputSize(_ren, &w, &h);
+		const int sz = std::max(10, h / 40);
+		SDL_Rect logical; SDL_RenderGetViewport(_ren, &logical);
+		float sx = 1, sy = 1; SDL_RenderGetScale(_ren, &sx, &sy);
+		int lw = 0, lh = 0; SDL_RenderGetLogicalSize(_ren, &lw, &lh);
+		SDL_RenderSetLogicalSize(_ren, 0, 0); SDL_RenderSetScale(_ren, 1, 1); SDL_RenderSetViewport(_ren, nullptr);
+		SDL_Rect r{sz / 2, sz / 2, sz, sz};
+		SDL_SetRenderDrawColor(_ren, 0, 0, 0, 255); SDL_RenderFillRect(_ren, &r);
+		r = {sz / 2 + 2, sz / 2 + 2, sz - 4, sz - 4};
+		SDL_SetRenderDrawColor(_ren, 255, 0, 0, 255); SDL_RenderFillRect(_ren, &r);
+		if (lw && lh) SDL_RenderSetLogicalSize(_ren, lw, lh);
+		else { SDL_RenderSetScale(_ren, sx, sy); SDL_RenderSetViewport(_ren, &logical); }
+	}
+	SDL_RenderPresent(_ren);
+}
+
+static int f10Watch(void *self, SDL_Event *e) {
+	if (e->type == SDL_KEYDOWN && e->key.keysym.sym == SDLK_F10 && !e->key.repeat) {
+		auto *fe = (SdlFrontend *)self;
+		fe->f10Pressed();
+	}
+	return 0;
+}
+
+void SdlFrontend::setF10(std::function<void()> f) {
+	_f10 = std::move(f);
+	if (!_f10Watch) { _f10Watch = true; SDL_AddEventWatch(f10Watch, this); }
 }
 
 void SdlFrontend::injectClick(int x, int y) {
@@ -1343,7 +1385,7 @@ int SdlFrontend::form(const std::string &title, std::vector<FormField> &fields, 
 			centerText(_ren, b.x + b.w / 2, b.y + (bh - 14) / 2, buttons[i], 2, tc);
 		}
 		centerText(_ren, panel.x + panel.w / 2, panel.y + panel.h - 28, "TAB NEXT BOX  ENTER OK  ESC CANCEL", 2, kGrey);
-		SDL_RenderPresent(_ren);
+		show();
 		SDL_Delay(16);
 	}
 	SDL_StopTextInput();

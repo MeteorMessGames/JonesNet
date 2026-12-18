@@ -51,6 +51,7 @@ struct Obj {
 
 struct ScriptRT {
 	Script s;
+	std::vector<uint8_t> initData;   // the script's data as loaded (DisposeScript: the next load starts from it again)
 	uint16_t seg = 0;
 	std::vector<Value> locals;
 	std::unordered_map<uint16_t, std::unique_ptr<Obj>> objs; // keyed by property-start offset
@@ -80,6 +81,13 @@ public:
 	Obj *objectAt(Value v);
 	Obj *classByNumber(uint16_t n);
 	ScriptRT *loadScript(uint16_t number);
+	// DisposeScript (replay rules 5): the game is done with the script. Its next load by the game (ScriptID, a call into it)
+	// starts it afresh, as the original's reload does: locals, objects' properties and data as in the resource. The
+	// objects keep their addresses (nothing is freed). Host-side lookups (loadScript) do not count as loads.
+	void disposeScript(uint16_t number) { if (number) _disposed.insert(number); }
+	ScriptRT *gameLoadScript(uint16_t number);
+	Obj *gameClass(uint16_t n);
+	Value acc() const { return _acc; }
 	Value exportOf(uint16_t script, uint16_t entry);
 	std::string describe(Value v);
 	std::string readString(Value v);
@@ -173,6 +181,7 @@ private:
 	int _depth = 0;
 	uint64_t _insns = 0;
 	std::vector<Frame *> _frames; // live frames, innermost last (for diagnostics)
+	std::set<uint16_t> _disposed; // scripts disposed and not yet loaded again (see disposeScript)
 	std::function<void(const std::string &)> _trace;
 	struct Provider { StateSave save; StateLoad load; };
 	std::vector<Provider> _providers;

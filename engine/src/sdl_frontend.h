@@ -41,11 +41,18 @@ public:
 	bool pollEvent(InputEvent &e) override;
 	// Test builds: called on every poll with the poll number, the event handed to the game (or null) and the pointer.
 	void setInputTap(std::function<void(long poll, const InputEvent *e, int mx, int my)> t) { _tap = std::move(t); }
+	// Test-build recorder: its own copy of the same tap (online turn play uses the one above), and a frame tap that sees
+	// every picture the window shows (game, menus, host screens) as ARGB pixels, just before it is shown.
+	void setRecordTap(std::function<void(long poll, const InputEvent *e, int mx, int my)> t) { _recTap = std::move(t); }
+	void setFrameTap(std::function<void(const uint32_t *px, int w, int h)> t, int everyMs = 100) { _frameTap = std::move(t); _frameEvery = everyMs; _lastGrab = 0; }
 	long polls() const { return _polls; }
 	void resetPolls() { _polls = 0; }
 	// Called while the game waits, with the game-clock tick reached so far (about every 16 ms, and once at the target).
 	void setTickHook(std::function<void(int tick)> h) { _tickHook = std::move(h); }
-	void setRecIndicator(bool on) { _rec = on; }
+	void setRecIndicator(int state) { _rec = state; }   // test builds: 0 off, 2 recording (blinking red square, drawn on every screen, not recorded)
+	// Test builds: F10 on any screen (game, menus, host screens), caught as SDL receives it.
+	void setF10(std::function<void()> f);
+	void f10Pressed() { if (_f10) { auto f = _f10; f(); } }
 	// Online play. The poll hook runs at the start of every poll (before the event is chosen) and may block or throw.
 	// With an input source set, the game is fed from it instead of the keyboard and mouse: it returns true when it
 	// hands the game an event, and always sets the pointer position. Turbo runs without pacing or most drawing.
@@ -74,7 +81,7 @@ public:
 	void setSkin(const SkinImage &board, const SkinImage avatars[4]);
 	// The "sending turn" screen: the store's computer with a green message and animated dots, shown until done() is true
 	// (and at least minMs). Input is read and dropped; the window stays alive.
-	void setComputer(const SkinImage &im);
+	void setComputer(const SkinImage &im, bool smooth);
 	void sendingScreen(const std::function<bool()> &done, int minMs = 3000);
 	// Update screens. computerScreen: the store's computer with a word on its monitor (DOWNLOADING, INSTALLING ...),
 	// a line under it, and a progress bar when pct >= 0. step() is called every frame, fills those in and returns
@@ -167,13 +174,21 @@ private:
 	std::function<std::vector<std::string>()> _promptLog;
 	std::function<void(int)> _tickHook;
 	std::function<void(long, const InputEvent *, int, int)> _tap;
+	std::function<void(long, const InputEvent *, int, int)> _recTap;
+	std::function<void(const uint32_t *, int, int)> _frameTap;
+	std::vector<uint32_t> _grab;
+	int _frameEvery = 100;
+	uint64_t _lastGrab = 0;
+	void show();   // SDL_RenderPresent, after handing the picture to the frame tap
+	std::function<void()> _f10;
+	bool _f10Watch = false;
 	std::function<void(long)> _pollHook;
 	std::function<bool(long, InputEvent &, int &, int &)> _source;
 	bool _turbo = false, _ignoreInput = false;
 	int _lastTicks = 0;
 	uint64_t _lastShown = 0;
 	long _polls = 0;
-	bool _rec = false;
+	int _rec = 0;
 	int64_t _start = 0;   // real time (ms) at game tick 0; may be negative after the game clock ran ahead in turbo
 	int _crtMode = 0, _scaleSel = 0;
 	bool _square = false;

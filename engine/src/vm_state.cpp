@@ -80,6 +80,8 @@ std::vector<uint8_t> Vm::saveState() {
 		pr.save(blob);
 		w.blob(blob);
 	}
+	w.u16((unsigned)_disposed.size());   // (appended: older saves end before it, older builds ignore it)
+	for (uint16_t n : _disposed) w.u16(n);
 	return out;
 }
 
@@ -145,6 +147,9 @@ bool Vm::loadState(const std::vector<uint8_t> &data, std::string *err) {
 	}
 	// Older saves have fewer provider blobs (new kinds of state are only ever appended): the missing ones keep their defaults.
 	if (!r.ok || np > _providers.size()) return fail("saved game is damaged or from another version");
+	std::set<uint16_t> disposed;
+	if (p < end) { unsigned nd = r.u16(); for (unsigned i = 0; i < nd && r.ok; i++) disposed.insert((uint16_t)r.u16()); }
+	if (!r.ok) return fail("saved game is damaged or from another version");
 	// commit
 	_mem = std::move(mem);
 	for (auto &pd : pend) { pd.sc->locals = std::move(pd.locals); pd.sc->s.data = std::move(pd.data); }
@@ -156,6 +161,7 @@ bool Vm::loadState(const std::vector<uint8_t> &data, std::string *err) {
 		it->second->alive = o.alive;
 	}
 	_clones = std::move(clones);
+	_disposed = std::move(disposed);
 	_freeClones = std::move(freeClones);
 	for (unsigned i = 0; i < np; i++) {
 		const uint8_t *bp = blobs[i].data();

@@ -666,7 +666,18 @@ bool SoundSystem::cdAudioAvailable() {
 		break;
 	}
 	if (_cdBin.empty()) return false;
-	std::ifstream f(_rm.dirContaining("cdaudio.map") + "/cdaudio.map", std::ios::binary);
+	loadCdMap();
+	return !_cdMap.empty();
+}
+
+// cdaudio.map: the CD's speech clips, {u16 id, u32 sector offset (low 28 bits), u32 sectors}. It sits with the CD scripts,
+// so it is there with or without the disc image.
+void SoundSystem::loadCdMap() {
+	if (_cdMapLoaded) return;
+	_cdMapLoaded = true;
+	const std::string dir = _rm.dirContaining("cdaudio.map");
+	if (dir.empty()) return;
+	std::ifstream f(dir + "/cdaudio.map", std::ios::binary);
 	std::vector<uint8_t> m((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 	for (size_t i = 0; i + 10 <= m.size(); i += 10) {
 		int id = m[i] | (m[i + 1] << 8);
@@ -675,7 +686,6 @@ bool SoundSystem::cdAudioAvailable() {
 		uint32_t sz = m[i + 6] | (m[i + 7] << 8) | (m[i + 8] << 16) | ((uint32_t)m[i + 9] << 24);
 		_cdMap[id] = {off, sz};
 	}
-	return !_cdMap.empty();
 }
 
 std::string SoundSystem::selectSpeech(const std::string &key0) {
@@ -693,6 +703,20 @@ std::string SoundSystem::selectSpeech(const std::string &key0) {
 }
 
 int SoundSystem::speechPlay(int number) {
+	const int len = speechPlayOutput(number);
+	if (!cdLineLengths) return len;
+	loadCdMap();
+	if (_cdMap.empty()) return len;   // no CD scripts: nothing to agree on
+	auto c = _cdMap.find(number);
+	const int cdLen = c == _cdMap.end() ? 0 : (int)((int64_t)c->second.size * 60 / 75);
+	std::lock_guard<std::mutex> lk(_mu);
+	if (cdLen == 0) _speechOn = false;   // the CD has no such line: none is heard, as on the CD
+	_speechVmLen = cdLen; _speechVmPos = 0; _speechVmOn = cdLen > 0; _speechPaused = false;
+	if (len != cdLen) LOGI("speech %d: %d ticks on this output, %d (CD) for the game", number, len, cdLen);
+	return cdLen;
+}
+
+int SoundSystem::speechPlayOutput(int number) {
 	_speechNum = number;
 	{ std::lock_guard<std::mutex> lk(_mu); _speechHeld = false; }
 	// All file reading happens before the lock is taken (only the game thread uses the maps), so a slow disk or CD

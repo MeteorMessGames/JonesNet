@@ -66,6 +66,7 @@ ScriptRT *Vm::loadScript(uint16_t number) {
 	if (!e || !_rm.read(*e, d)) throw VmError("script " + std::to_string(number) + " not found");
 	auto sc = std::make_unique<ScriptRT>();
 	if (!parseScript(number, d, sc->s)) throw VmError(sc->s.error);
+	sc->initData = sc->s.data;
 	sc->seg = (uint16_t)_bySeg.size();
 	ScriptRT *raw = sc.get();
 	_bySeg.push_back(raw);
@@ -95,6 +96,38 @@ ScriptRT *Vm::loadScript(uint16_t number) {
 		raw->objs[start] = std::move(o);
 	}
 	return raw;
+}
+
+ScriptRT *Vm::gameLoadScript(uint16_t number) {
+	ScriptRT *sc = loadScript(number);
+	if (_disposed.empty() || !_disposed.count(number)) return sc;
+	for (Frame *f : _frames) if (f->sc == sc) return sc;   // still running (a script that disposed itself and is re-entered): later
+	_disposed.erase(number);
+	sc->s.data = sc->initData;
+	std::unordered_set<uint16_t> reloc(sc->s.relocs.begin(), sc->s.relocs.end());
+	auto word = [&](size_t pos) -> Value {
+		Value v;
+		v.off = rd16(sc->s.data, pos);
+		if (reloc.count((uint16_t)pos)) v.seg = sc->seg;
+		return v;
+	};
+	size_t li = 0;
+	for (auto &b : sc->s.blocks) {
+		if (b.type != kBlkLocals) continue;
+		for (size_t p = b.pos + 4; p + 1 < b.pos + b.size && li < sc->locals.size(); p += 2) sc->locals[li++] = word(p);
+	}
+	for (auto &kv : sc->objs) {
+		Obj &o = *kv.second;
+		uint16_t start = (uint16_t)(o.def->blockPos + 4 + 8);
+		for (uint16_t i = 0; i < o.def->propCount && i < o.props.size(); i++) o.props[i] = word(start + 2u * i);
+		o.alive = true;
+	}
+	return sc;
+}
+
+Obj *Vm::gameClass(uint16_t n) {   // the class and super instructions load the class's script (afresh if disposed)
+	if (!_disposed.empty() && n < _classScript.size() && _disposed.count(_classScript[n])) gameLoadScript(_classScript[n]);
+	return classByNumber(n);
 }
 
 Obj *Vm::objectAt(Value v) {
@@ -131,7 +164,7 @@ Obj *Vm::classByNumber(uint16_t n) {
 }
 
 Value Vm::exportOf(uint16_t script, uint16_t entry) {
-	ScriptRT *sc = loadScript(script);
+	ScriptRT *sc = gameLoadScript(script);
 	if (entry >= sc->s.exports.size()) throw VmError("script " + std::to_string(script) + " has no export " + std::to_string(entry));
 	Value v;
 	v.seg = sc->seg;
@@ -538,7 +571,7 @@ Value Vm::run(Frame f) {
 				nf.selector = f.selector;
 				if (r == opCall) { nf.sc = f.sc; nf.pc = (uint32_t)((int)f.pc + a); }
 				else {
-					ScriptRT *t = r == opCallb ? _byNumber.at(0) : loadScript((uint16_t)a);
+					ScriptRT *t = r == opCallb ? _byNumber.at(0) : gameLoadScript((uint16_t)a);
 					int entry = r == opCallb ? a : b2;
 					if ((size_t)entry >= t->s.exports.size()) throw VmError("export " + std::to_string(entry) + " missing in script " + std::to_string(t->s.number));
 					nf.sc = t;
@@ -559,7 +592,7 @@ Value Vm::run(Frame f) {
 			if (r == opSend) target = _acc;
 			if (r == opSuper) {
 				int cls = operand(isB, false);
-				Obj *c = classByNumber((uint16_t)cls);
+				Obj *c = gameClass((uint16_t)cls);
 				if (!c) throw VmError("super of unknown class " + std::to_string(cls) + "\n" + where());
 				superCls = objectValue(c);
 				useSuper = true;
@@ -584,7 +617,7 @@ Value Vm::run(Frame f) {
 		}
 		case opClass: {
 			int n = operand(isB, false);
-			Obj *c = classByNumber((uint16_t)n);
+			Obj *c = gameClass((uint16_t)n);
 			if (!c) throw VmError("unknown class " + std::to_string(n) + "\n" + where());
 			_acc = objectValue(c);
 			break;

@@ -3,7 +3,7 @@
 #   tools/release.sh [--deploy] [--force-online] [--linux]
 # Reads the version from src/version.h and the notes from ../release-notes/<version>.txt ("- " lines).
 #   --force-online  online play needs this build from now on (older copies get "out of date")
-#   --linux         also publish the Linux binary (build/jones)
+#   --linux         also publish the Linux binary (build-release/jones)
 # Needs SDL2_DIR for the Windows build (see build-win.sh) and engine/server.url.
 set -e
 cd "$(dirname "$0")/.."
@@ -14,9 +14,9 @@ for a in "$@"; do case "$a" in --deploy) DEPLOY=1;; --force-online) FORCE=1;; --
 [ -f release.conf ] && . ./release.conf
 if [ -n "$DEPLOY" ] && { [ -z "$RELEASE_HOST" ] || [ -z "$RELEASE_DIR" ]; }; then echo "set RELEASE_HOST and RELEASE_DIR (engine/release.conf)"; exit 1; fi
 v() { sed -n "s/^#define JONES_VERSION_$1 \([0-9]*\).*/\1/p" src/version.h; }
-MAJ=$(v MAJOR); MIN=$(v MINOR); PAT=$(v PATCH)
-VERSION=$MAJ.$MIN.$PAT
-BUILD=$((MAJ * 10000 + MIN * 100 + PAT))
+MAJ=$(v MAJOR); MIN=$(v MINOR); PAT=$(v PATCH); TWK=$(v TWEAK); TWK=${TWK:-0}
+VERSION=$MAJ.$MIN.$PAT; [ "$TWK" -gt 0 ] && VERSION=$VERSION.$TWK
+BUILD=$(((MAJ * 10000 + MIN * 100 + PAT) * 10 + TWK))   # as JONES_BUILD in src/version.h
 REV=$(sed -n 's/^#define JONES_REPLAY_REV \([0-9]*\).*/\1/p' src/version.h)
 NOTES=../release-notes/$VERSION.txt
 [ -f "$NOTES" ] || { echo "write $NOTES first (one '- ' line per change)"; exit 1; }
@@ -25,16 +25,19 @@ echo "== release $VERSION (build $BUILD, replay rules $REV)"
 
 echo "== checks"
 T=$(cd ../server && python3 -m unittest tests.test_server 2>&1) && echo "$T" | grep -E "^(Ran|OK)" | tr '\n' ' ' && echo || { echo "$T" | tail -20; echo "server tests failed: not releasing"; exit 1; }
-cmake --build build -j8 >/dev/null || { echo "build failed: not releasing"; exit 1; }
+# Players get normal builds: the test builds (F10 recorder, "[TEST BUILD]") stay in build/ and build-win/.
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=RelWithDebInfo -DJONES_TEST_BUILD=OFF >/dev/null && cmake --build build-release -j8 >/dev/null || { echo "build failed: not releasing"; exit 1; }
 echo "== replay check (online games kept in ../server/golden)"
-tools/replay-check.sh build/jones || { echo "a kept online game no longer replays the same way: not releasing"; exit 1; }
+tools/replay-check.sh build-release/jones || { echo "a kept online game no longer replays the same way: not releasing"; exit 1; }
+REPLAY_CFG=speech=dac-sb tools/replay-check.sh build-release/jones || { echo "online games replay differently with Sound Blaster speech: not releasing"; exit 1; }
 
 echo "== Windows build"
-OUT=build-win tools/build-win.sh >/dev/null
+OUT=build-win-release RELEASE=1 tools/build-win.sh >/dev/null
 STAGE=release-out/$BUILD
 rm -rf "$STAGE"; mkdir -p "$STAGE/win64"
-cp build-win/jones.exe build-win/SDL2.dll "$STAGE/win64/"
-if [ -n "$LINUX" ]; then mkdir -p "$STAGE/linux64"; cp build/jones "$STAGE/linux64/"; fi
+cp build-win-release/jones.exe build-win-release/SDL2.dll "$STAGE/win64/"
+if [ -n "$LINUX" ]; then mkdir -p "$STAGE/linux64"; cp build-release/jones "$STAGE/linux64/"; fi
+if grep -a -l "TEST BUILD" "$STAGE"/*/jones* ; then echo "a test build is staged: not releasing"; exit 1; fi
 
 echo "== manifest"
 PREV=release-out/manifest.prev.json

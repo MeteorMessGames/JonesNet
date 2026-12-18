@@ -81,6 +81,8 @@ bool loadSkin(ResourceManager &rm, SdlFrontend &fe) {
 					for (int i : kill) px[i] = 0;
 				}
 				SkinImage comp; comp.w = w; comp.h = h; comp.argb = px;
+				const bool sharp = !getenv("JONES_SMOOTH_COMPUTER");   // user: the smoothed one looked too blurry; shown as the game's own pixels
+				if (sharp) { fe.setComputer(comp, false); return true; }
 				for (int pass = 0; pass < 3; pass++) {   // Scale2x
 					SkinImage o; o.w = comp.w * 2; o.h = comp.h * 2; o.argb.resize((size_t)o.w * o.h);
 					auto g = [&](int x, int y) { x = std::min(std::max(x, 0), comp.w - 1); y = std::min(std::max(y, 0), comp.h - 1); return comp.argb[(size_t)y * comp.w + x]; };
@@ -129,7 +131,7 @@ bool loadSkin(ResourceManager &rm, SdlFrontend &fe) {
 					}
 					comp = std::move(o);
 				}
-				fe.setComputer(comp);
+				fe.setComputer(comp, true);
 			}
 		}
 	}

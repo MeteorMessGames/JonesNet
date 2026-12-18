@@ -3,7 +3,8 @@
 # must still replay exactly. For each one: a local server on a copy of it, a session for the seat whose turn is
 # next, and the client (dummy video and audio) told to replay every turn unseen and stop at that seat's turn
 # (JONES_VERIFY_REPLAY, see TurnPlay::verifyRun). Any turn ending at another poll or state fails the check.
-#   tools/replay-check.sh [path/to/jones]      (default build/jones; game files from JONES_CD, default ../jonescd)
+#   tools/replay-check.sh [path/to/jones]      (default build/jones; game files from JONES_CD, default ../jonescd;
+#   REPLAY_CFG adds jones.cfg lines, e.g. 'speech=dac-sb')
 cd "$(dirname "$0")/.." || exit 2
 BIN=$(realpath "${1:-build/jones}")
 CD=$(realpath "${JONES_CD:-../jonescd}")
@@ -33,6 +34,7 @@ PY
 	python3 ../server/jonesd.py --db "$dir/server.db" --port "$port" --summary-every 0 >"$dir/server.txt" 2>&1 &
 	spid=$!
 	printf 'cd=%s\nserver=http://127.0.0.1:%s\nnetname=%s\nnettoken=%s\n' "$CD" "$port" "$user" "$token" >"$dir/jones.cfg"
+	[ -n "$REPLAY_CFG" ] && printf '%s\n' "$REPLAY_CFG" >>"$dir/jones.cfg"   # e.g. REPLAY_CFG=speech=dac-sb: other players' settings
 	sleep 1
 	(cd "$dir" && JONES_PLAY_GID=$gid JONES_VERIFY_REPLAY=1 JONES_NO_UPDATE=1 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
 		timeout 1200 "$BIN" "$CD" >"$dir/out.txt" 2>&1)

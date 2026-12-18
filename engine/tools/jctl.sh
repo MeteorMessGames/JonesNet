@@ -11,7 +11,7 @@
 # Commands: click/down/up/move X Y [r|m] (game coordinates), key NAME (Return, Escape, Up, F2, ctrl+s ...), text STRING,
 # pad a|b|start|dpup..., pad hold|release BUTTON, pad axis leftx|lefty VALUE, menu, pick TEXT|N, status, shot FILE.png, quit.
 # JCTL_VIDEO=x11 shows a real window instead (needs DISPLAY).
-BIN=$(realpath "$(dirname "$0")/../build/jones")
+BIN=$(realpath "${JCTL_BIN:-$(dirname "$0")/../build/jones}")   # JCTL_BIN: another client build
 GAME=$(realpath "$(dirname "$0")/../../jonescd")
 what=$1; shift
 D=$(realpath -m "$1"); shift
@@ -35,7 +35,7 @@ start)
 	running && { echo "already running"; exit 1; }
 	rm -f "$D/ctl" "$D/ctl.out"; mkfifo "$D/ctl"; : > "$D/ctl.out"
 	(tail -f /dev/null > "$D/ctl" & echo $! > "$D/holder")
-	(cd "$D" && JONES_CTL="$D/ctl" JONES_NO_UPDATE=1 SDL_VIDEODRIVER=${JCTL_VIDEO:-dummy} SDL_AUDIODRIVER=dummy \
+	(cd "$D" && JONES_CTL="$D/ctl" JONES_NO_UPDATE=${JONES_NO_UPDATE-1} SDL_VIDEODRIVER=${JCTL_VIDEO:-dummy} SDL_AUDIODRIVER=dummy \
 		"$BIN" "$GAME" > "$D/stdout.txt" 2>&1 & echo $! > "$D/pid")
 	for i in $(seq 1 200); do grep -q '^ready' "$D/ctl.out" 2>/dev/null && { echo "started (pid $(cat "$D/pid"))"; exit 0; }; running || break; sleep 0.1; done
 	echo "did not start"; tail -5 "$D/stdout.txt"; exit 1 ;;

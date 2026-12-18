@@ -28,6 +28,59 @@ namespace jones {
 
 struct OnlineLeave {};   // thrown out of the VM to go back to the title/menu (the game stays on the server)
 
+// The active player's state for the test control channel's "status" (server/standin.py drives a client by it).
+// Online every status has it; offline only with JONES_STATUS_PLAYER (a debugging switch).
+inline std::string playerStatus(Vm *vm) {
+	std::string st;
+	if (vm) {   // what a bot driving this client needs (server/standin.py): text box, the player's job, cash and place
+		int works = -1, cash = -1, enrolled = -1;
+		Value p = vm->global(302);
+		if (!p.isZero()) try { works = vm->send(p, "worksAt").s(); cash = vm->send(p, "cash").s(); enrolled = vm->send(p, "enrollments").s(); } catch (const VmError &) {}
+		st += " box=" + std::string(vm->global(506).isZero() ? "0" : "1") + " works=" + std::to_string(works) + " cash=" + std::to_string(cash) + " place=" + std::to_string(vm->global(457).s()) +
+		      " hours=" + std::to_string(vm->global(323).s()) + " enrolled=" + std::to_string(enrolled);   // hours of the week used (60 ends it)
+		// More for the bot (read-only lookups, as the game's own Goods objectAtIndex: and the Player's properties):
+		// bank balance, rent (per month, owed, weeks paid ahead), wage and occupation (a job item's indexNum), dependability, experience, clothes (casual 36,
+		// dress 35, business 34: quantity left), the job's clothes (uniform) and the degrees finished.
+		if (!p.isZero()) try {
+			auto prop = [&](const char *n) { return std::to_string(vm->send(p, n).s()); };
+			auto quan = [&](Value list, int index) -> int {
+				int n = vm->send(list, "size").s();
+				for (int i = 0; i < n; i++) { Value it = vm->send(list, "at", {I(i)}); if (!it.isZero() && vm->send(it, "indexNum").s() == index) return vm->send(it, "quantity").s(); }
+				return 0;
+			};
+			Value cons = vm->send(p, "consumables"), edu = vm->send(p, "education");
+			const int home = vm->send(p, "livesAt").s() == 0 ? 40 : 41;
+			st += " bank=" + prop("bankBal") + " rent=" + prop("curRent") + " rentowed=" + prop("rentOwed") + " livesat=" + prop("livesAt") +
+			      " rentweeks=" + std::to_string(cons.isZero() ? 0 : quan(cons, home)) + " wage=" + prop("wage") + " occ=" + prop("occupation") + " dep=" + prop("dependibility") +
+			      " exp=" + prop("experience") + " uniform=" + prop("uniform");
+			if (!cons.isZero()) st += " clothes=" + std::to_string(quan(cons, 36)) + "," + std::to_string(quan(cons, 35)) + "," + std::to_string(quan(cons, 34));
+			std::string deg;
+			if (!edu.isZero()) for (int i = 0, n = vm->send(edu, "size").s(); i < n; i++) {
+				Value it = vm->send(edu, "at", {I(i)});
+				if (!it.isZero() && vm->send(it, "quantity").s() >= vm->send(it, "unitsToGraduate").s()) deg += (deg.empty() ? "" : ",") + std::to_string(vm->send(it, "indexNum").s());
+			}
+			st += " degrees=" + (deg.empty() ? std::string("-") : deg);
+		} catch (const VmError &) {}
+		if (getenv("JONES_STATUS_PLAYER") && !p.isZero()) {   // debugging: every property of the active player, by name
+			Obj *o = vm->objectAt(p);
+			Obj *c = o ? vm->classByNumber(o->props[0].off) : nullptr;
+			if (o && c) for (size_t i = 4; i < o->props.size() && i < c->def->propSelectors.size(); i++) {
+				uint16_t id = c->def->propSelectors[i];
+				st += " p." + (id < vm->selectorNames().size() ? vm->selectorNames()[id] : std::to_string(id)) + "=" + std::to_string(o->props[i].s());
+			}
+			for (int i = 0; i < 700; i++) { Value v = vm->global(i); if (v.seg == 0) st += " g" + std::to_string(i) + "=" + std::to_string(v.s()); }
+			try {   // the open dialog's script (the computer player's moves in a building): where it is and what it waits for
+				Value d = vm->global(502);
+				Value sc = d.isZero() ? Value() : vm->send(d, "script");
+				if (!sc.isZero()) for (const char *n : {"state", "cycles", "seconds", "register", "ticks"}) try { st += std::string(" s.") + n + "=" + std::to_string(vm->send(sc, n).s()); } catch (const VmError &) {}
+				Value ls = vm->global(558);   // the speech sync in progress
+				st += " sync=" + std::string(ls.isZero() ? "0" : "1");
+			} catch (const VmError &) {}
+		}
+	}
+	return st;
+}
+
 class TurnPlay {
 public:
 	struct Hooks {
@@ -104,22 +157,7 @@ public:
 		static const char *names[] = {"none", "setup", "replay", "live", "waiting", "resume"};
 		std::string st = "online=" + std::to_string(_gid) + " mode=" + names[_mode] + " turn=" + std::to_string(_seg + 1) + " turns=" + std::to_string(_hist.size()) +
 		       " seat=" + std::to_string(_my) + " turnseat=" + std::to_string(_names.empty() ? 0 : (int)(_seg % _names.size()));
-		if (_vm) {   // what a bot driving this client needs (server/standin.py): text box, the player's job, cash and place
-			int works = -1, cash = -1, enrolled = -1;
-			Value p = _vm->global(302);
-			if (!p.isZero()) try { works = _vm->send(p, "worksAt").s(); cash = _vm->send(p, "cash").s(); enrolled = _vm->send(p, "enrollments").s(); } catch (const VmError &) {}
-			st += " box=" + std::string(_vm->global(506).isZero() ? "0" : "1") + " works=" + std::to_string(works) + " cash=" + std::to_string(cash) + " place=" + std::to_string(_vm->global(457).s()) +
-			      " hours=" + std::to_string(_vm->global(323).s()) + " enrolled=" + std::to_string(enrolled);   // hours of the week used (60 ends it)
-			if (getenv("JONES_STATUS_PLAYER") && !p.isZero()) {   // debugging: every property of the active player, by name
-				Obj *o = _vm->objectAt(p);
-				Obj *c = o ? _vm->classByNumber(o->props[0].off) : nullptr;
-				if (o && c) for (size_t i = 4; i < o->props.size() && i < c->def->propSelectors.size(); i++) {
-					uint16_t id = c->def->propSelectors[i];
-					st += " p." + (id < _vm->selectorNames().size() ? _vm->selectorNames()[id] : std::to_string(id)) + "=" + std::to_string(o->props[i].s());
-				}
-				for (int i = 0; i < 700; i++) { Value v = _vm->global(i); if (v.seg == 0) st += " g" + std::to_string(i) + "=" + std::to_string(v.s()); }
-			}
-		}
+		if (_vm) st += playerStatus(_vm);
 		return st;
 	}
 	// Tab while watching a move: play the rest of it at full speed.

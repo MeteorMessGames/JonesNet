@@ -36,6 +36,8 @@ RESUME.md
 engine/server.url
 engine/release-out/
 engine/build-win/
+engine/build-release/
+engine/build-win-release/
 engine/build-b/
 engine/release.conf
 

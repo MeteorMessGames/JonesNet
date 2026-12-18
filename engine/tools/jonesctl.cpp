@@ -14,6 +14,7 @@
 //   stub               list kernels that were stubbed so far
 //   quit
 // A line "ready" is printed whenever the game is waiting for the next command.
+#include <algorithm>
 #include "version.h"
 #include "audio.h"
 #include "captions.h"

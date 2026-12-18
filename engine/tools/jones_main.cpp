@@ -38,6 +38,7 @@ struct Config {
 	int crt = 0, dscale = 0, square = 0, smooth = 1, captions = 1, captionWords = 0, volMusic = 100, volSfx = 100, volSpeech = 100;
 	std::string server = JONES_DEFAULT_SERVER, netName, netToken;   // set at build time (engine/server.url); server= in this file or JONES_SERVER override it
 	int lastSeen = 0;   // newest build this copy has run (What's new is shown once after an update)
+	int liveGame = 0;   // the live game this copy last played: offered again at start (reconnect screen) until it ends
 	bool download = true;
 };
 
@@ -71,6 +72,7 @@ static bool loadConfig(Config &c) {
 		else if (k == "floppy" && c.floppy.empty()) c.floppy = v;
 		else if (k == "cd" && c.cd.empty()) c.cd = v;
 		else if (k == "lastseen") c.lastSeen = atoi(v.c_str());
+		else if (k == "livegame") c.liveGame = atoi(v.c_str());
 	}
 	if (c.server.empty()) c.server = JONES_DEFAULT_SERVER;
 	return true;
@@ -79,7 +81,7 @@ static bool loadConfig(Config &c) {
 static void saveConfig(const Config &c) {
 	std::ofstream f(kCfgFile);
 	f << "music=" << c.music << "\nspeech=" << c.speech << "\nlogic=" << c.policy.logic << "\ngraphics=" << c.policy.graphics
-	  << "\nsound=" << c.policy.sound << "\nspeechdata=" << c.policy.speech << "\ncrt=" << c.crt << "\nscale=" << c.dscale << "\nsquare=" << c.square << "\nsmooth=" << c.smooth << "\ncaptions=" << c.captions << "\ncaptionwords=" << (c.captionWords ? "spoken" : "floppy") << "\nserver=" << c.server << "\nnetname=" << c.netName << "\nnettoken=" << c.netToken << "\nvolmusic=" << c.volMusic << "\nvolsfx=" << c.volSfx << "\nvolspeech=" << c.volSpeech << "\nfloppy=" << c.floppy << "\ncd=" << c.cd << "\nlastseen=" << c.lastSeen << "\n";
+	  << "\nsound=" << c.policy.sound << "\nspeechdata=" << c.policy.speech << "\ncrt=" << c.crt << "\nscale=" << c.dscale << "\nsquare=" << c.square << "\nsmooth=" << c.smooth << "\ncaptions=" << c.captions << "\ncaptionwords=" << (c.captionWords ? "spoken" : "floppy") << "\nserver=" << c.server << "\nnetname=" << c.netName << "\nnettoken=" << c.netToken << "\nvolmusic=" << c.volMusic << "\nvolsfx=" << c.volSfx << "\nvolspeech=" << c.volSpeech << "\nfloppy=" << c.floppy << "\ncd=" << c.cd << "\nlastseen=" << c.lastSeen << "\nlivegame=" << c.liveGame << "\n";
 }
 
 // Floppy and CD builds use different resource map layouts; use that to tell the folders apart.
@@ -259,6 +261,15 @@ int main(int argc, char **argv) {
 	bool startScreensDone = false;
 #ifdef JONES_TEST_BUILD
 	Recorder recorder(fe);
+	// F10 records whatever is on screen, anywhere. In an offline game under way it also makes the exact-replay set,
+	// which needs the game's save service (the pointers are set while a game is built and cleared after it).
+	std::shared_ptr<SaveService> *recSaves = nullptr;
+	const std::string *recKey = nullptr;
+	fe.setF10([&]() {
+		std::shared_ptr<SaveService> sv = recSaves ? *recSaves : nullptr;
+		const bool online = sv && sv->disabled;
+		recorder.toggle(online ? nullptr : sv, recKey ? *recKey : std::string(), online ? "an online game" : sv ? "an offline game (or its intro and setup)" : "start screens or menus, no game yet");
+	});
 #endif
 	if (!fe.init(cfg.scale)) { LOGE("could not open the window"); return 1; }
 	if (const char *c = getenv("JONES_CTL")) fe.ctlOpen(c);   // test control channel (tools/jctl.sh)
@@ -284,18 +295,13 @@ int main(int argc, char **argv) {
 		fe.setGameStyle(loadSkin(rm, fe));   // every menu and prompt is drawn like the game's own dialogs when its art loads
 		if (const char *t = getenv("JONES_TEST_RECONNECT")) {   // test: the reconnect screen with sample text (wait | bot | over)
 			const std::string kind = t;
-			const uint64_t shown = SDL_GetTicks64();
-			int r = fe.reconnectScreen([&](SdlFrontend::ReconnectState &st) {
-				int left = std::max(0, 42 - (int)((SDL_GetTicks64() - shown) / 1000));
-				st.glass1 = "SIGNAL"; st.glass2 = "LOST";
-				st.line = "YOUR LIVE GAME WITH SEAT1 AND SEAT3 IS STILL ON";
-				if (kind == "over") { st.glass1 = "GAME"; st.glass2 = "OVER"; st.line = "YOUR LIVE GAME WITH SEAT1 AND SEAT3 HAS ENDED"; st.sub = "SEAT1 REACHED ALL FOUR GOALS"; st.buttons = {"CONTINUE"}; return; }
-				st.sub = kind == "bot" ? "A BOT HAS BEEN PLAYING FOR YOU SINCE WEEK 3" : "YOUR PLACE IS HELD FOR " + std::to_string(left) + " MORE SECONDS";
-				st.buttons = {"RECONNECT", "NOT NOW"};
-			});
+			Json v = Json::parse(std::string("{\"status\":\"") + (kind == "over" ? "done" : "active") + "\",\"my_seat\":1,\"turn_seat\":" + (kind == "wait" ? "1" : "0") +
+				",\"standin_wait\":60,\"seats\":[{\"name\":\"Seat1\",\"avatar\":0,\"online\":true},{\"name\":\"Seat2\",\"avatar\":1,\"away_for\":18,\"standin\":" +
+				(kind == "bot" ? "true" : "false") + "},{\"name\":\"Seat3\",\"avatar\":2,\"online\":true}]}");
+			int r = reconnectOffer(fe, v, nullptr);
 			LOGI("test reconnect screen: button %d", r);
 		}
-		if (!startScreensDone) {   // once per run, before the game: What's new after an update, else the offer of a newer version
+		if (!startScreensDone) {   // once per run, before the game: What's new after an update, then the offer of a newer version
 			startScreensDone = true;
 			if (updatedFrom || (hadConfig && cfg.lastSeen < JONES_BUILD)) {
 				std::vector<ReleaseNotes> notes = savedNotes();
@@ -307,7 +313,9 @@ int main(int argc, char **argv) {
 				while (!notes.empty() && notes[0].version != JONES_VERSION && notes.size() > 1) notes.erase(notes.begin());   // start at this version
 				if (!notes.empty() && notes[0].version == JONES_VERSION) updUi.whatsNew(notes);
 				LOGI("what's new: %s (from build %d)", notes.empty() || notes[0].version != JONES_VERSION ? "no notes for this version" : "shown", updatedFrom);
-			} else if (!updatesDisabled() && online.net.hasServer()) {
+			}
+			// Then the offer of a newer version, if there is one (also after What's new: a copy put in by hand can be behind).
+			if (!updatesDisabled() && online.net.hasServer()) {
 				for (int k = 0; k < 20 && !upd->done; k++) SDL_Delay(100);   // a short wait: offline players are not held up
 				UpdateInfo u = freshUpdate(false);
 				if (u.newer()) updUi.offer(u, false);
@@ -323,7 +331,7 @@ int main(int argc, char **argv) {
 		        cfg.policy.speech ? "CD" : "floppy", used.c_str(), snd.soundfontInUse().c_str());
 		fe.setTitle(std::string("Jones in the Fast Lane - ") + (cfg.policy.logic ? (cfg.policy.graphics + cfg.policy.sound + cfg.policy.speech == 3 ? "CD" : cfg.policy.graphics + cfg.policy.sound + cfg.policy.speech == 0 ? "CD game, floppy assets" : "CD game, mixed assets") : "floppy") + " | F5 swap assets, Esc settings, F9 filter, F11 fullscreen"
 #ifdef JONES_TEST_BUILD
-		            " | F10 record [TEST BUILD]"
+		            " | F10 record anything [TEST BUILD]"
 #endif
 		);
 		snd.musicGain(cfg.volMusic); snd.sfxGain(cfg.volSfx); snd.speechGain(cfg.volSpeech);
@@ -348,10 +356,28 @@ int main(int argc, char **argv) {
 
 		const std::string assetKey = rm.layout() + ":" + std::to_string(rm.entries().size()) + ":" + std::to_string(cfg.policy.logic);
 		std::shared_ptr<SaveService> saves;
+#ifdef JONES_TEST_BUILD
+		recSaves = &saves; recKey = &assetKey;
+#endif
 		std::unique_ptr<Graphics> gfx;
 		std::unique_ptr<TurnPlay> turnPlay;
 		std::unique_ptr<ChatLog> chat;   // online games: the game's chat feed
 		int onlineGid = getenv("JONES_PLAY_GID") ? atoi(getenv("JONES_PLAY_GID")) : 0;   // test rig: go straight into this online game
+		if (!onlineGid && cfg.liveGame && online.net.hasServer()) {   // the last live game this copy played: still on?
+			const int gid = cfg.liveGame;
+			if (!online.net.loggedIn() && !online.savedName.empty()) online.net.resume(online.savedName, online.savedToken);
+			NetReply g = online.net.loggedIn() ? online.net.game(gid) : NetReply();
+			if (g.ok && g.json["mode"].str() == "live" && g.json["my_seat"].num(-1) >= 0 &&
+			    (g.json["status"].str() == "active" || g.json["status"].str() == "done")) {
+				int r = reconnectOffer(fe, g.json, [&]() { return online.net.game(gid); });
+				LOGI("reconnect screen, live game %d: %s", gid, r == 0 ? "reconnect" : r == 1 ? "not now" : "it has ended");
+				if (r == 0) onlineGid = gid;
+				if (r == 2) { cfg.liveGame = 0; saveConfig(cfg); }
+			} else if (g.status == 404 || g.status == 403 || (g.ok && g.json["status"].str() != "active")) {
+				LOGI("live game %d is gone or not ours (%d): no reconnect screen", gid, g.status);
+				cfg.liveGame = 0; saveConfig(cfg);
+			} else LOGI("live game %d: server not reached (%s): no reconnect screen", gid, g.message.c_str());
+		}
 		bool restart = false;
 		std::function<void(int)> restartKeepingGame;   // rebuild for an asset change, saving the game first (set below)
 		fe.setHotkeyHandler([&](int k) {
@@ -526,9 +552,6 @@ int main(int argc, char **argv) {
 				if (restart) throw RestartRequested();
 				return;
 			}
-#ifdef JONES_TEST_BUILD
-			if (k == 10) { if (turnPlay) { fe.setTitle("Jones in the Fast Lane [TEST BUILD] - recording is off during online games"); return; } recorder.toggle(saves, assetKey); return; }
-#endif
 			if (k == 9) { cfg.crt = (fe.crt() + 1) % 3; fe.setCrt(cfg.crt); saveConfig(cfg); return; }
 			if (k == 7) { cfg.speech = nextDevice(snd, DeviceKind::Speech, snd.speechKey(), 1); snd.selectSpeech(cfg.speech); fe.setTitle("Jones in the Fast Lane - speech: " + deviceName(snd, cfg.speech)); saveConfig(cfg); }
 			if (k == 8) { cfg.music = nextDevice(snd, DeviceKind::Music, snd.musicKey(), 1); snd.selectMusic(cfg.music); fe.setTitle("Jones in the Fast Lane - music: " + deviceName(snd, cfg.music)); saveConfig(cfg); }
@@ -545,6 +568,25 @@ int main(int argc, char **argv) {
 				      " player=" + (vm->global(302).isZero() ? std::string("none") : std::to_string(vm->global(302).seg) + ":" + std::to_string(vm->global(302).off));
 			}
 			if (turnPlay) st += " " + turnPlay->ctlStatus();
+			else if (vm && getenv("JONES_STATUS_PLAYER")) st += playerStatus(vm.get());   // offline: the active player too (debugging)
+			if (vm && getenv("JONES_STATUS_PLAYER")) {   // debugging: kernel functions the game called that do not exist here (each a no-op)
+				std::string k;
+				for (auto &l : vm->stubLog()) { std::string n = l.substr(0, l.find('(')); if (k.find("," + n + ",") == std::string::npos) k += "," + n + ","; }
+				st += " stubs=" + (k.empty() ? std::string("-") : k);
+			}
+			if (vm && getenv("JONES_TRACE")) {   // debugging: touch $JONES_TRACE.on, then a status call traces the next JONES_TRACE_N (300000) VM instructions to $JONES_TRACE
+				std::string on = std::string(getenv("JONES_TRACE")) + ".on";
+				if (FILE *t = fopen(on.c_str(), "r")) {
+					fclose(t); remove(on.c_str());
+					auto f = std::make_shared<FILE *>(fopen(getenv("JONES_TRACE"), "w"));
+					auto left = std::make_shared<long>(getenv("JONES_TRACE_N") ? atol(getenv("JONES_TRACE_N")) : 300000);
+					vm->setTrace([f, left](const std::string &line) {
+						if (*f) fprintf(*f, "%s\n", line.c_str());
+						if (--*left == 0 && *f) { fclose(*f); *f = nullptr; }   // (the hook stays: it cannot remove itself while it runs)
+					});
+					st += " trace=on";
+				}
+			}
 			return st;
 		});
 		// An asset change rebuilds everything. A local game under way is saved first, at the next point a save can be
@@ -565,6 +607,7 @@ int main(int argc, char **argv) {
 			fe.setPollHook(nullptr); fe.setInputSource(nullptr); fe.setTurbo(false);
 			snd.reset();   // a fresh game starts with no sounds and its clock at zero
 			snd.silentLines = true;
+			snd.cdLineLengths = false;
 			gfx.reset();   // the old Graphics must go first: its destructor clears the frontend's pointer-refresh hook the new one sets
 			gfx = std::make_unique<Graphics>(rm);
 			gfx->setFrontend(&fe);
@@ -621,6 +664,7 @@ int main(int argc, char **argv) {
 						if (mySeat < 0 || (g.json["status"].str() != "active" && g.json["status"].str() != "done")) { showNotice(fe, "ONLINE", "This game cannot be played from here yet."); onlineGid = 0; run = true; continue; }
 						gfx->houseRules = true;
 						snd.silentLines = false;   // every client must replay the same waits: no silent lines (they depend on the speech data setting)
+						snd.cdLineLengths = true;   // and every line lasts its CD length, whatever the speech output or disc image
 						saves->disabled = true;   // online games leave no save files
 						gfx->playerLabel = [names](int p) { return p >= 1 && p <= (int)names.size() ? names[p - 1] : "PLAYER " + std::to_string(p); };
 						vm->seedRandom(0x4a6f6e00u + (uint32_t)gid);   // every client starts the same timeline
@@ -658,6 +702,7 @@ int main(int argc, char **argv) {
 						hk.notice = [&](const std::string &m) { showNotice(fe, "ONLINE", m); };
 						hk.watchAll = online.watchAll; online.watchAll = false;
 						hk.live = g.json["mode"].str() == "live";
+						if (hk.live && g.json["status"].str() == "active" && cfg.liveGame != gid) { cfg.liveGame = gid; saveConfig(cfg); }
 						hk.avatars = seatAvatars(g.json["seats"]);
 						turnPlay = std::make_unique<TurnPlay>(fe, online.net, gid, mySeat, names, hk);
 						turnPlay->attach(*vm);
@@ -708,6 +753,10 @@ int main(int argc, char **argv) {
 					run = true;
 				} catch (const OnlineLeave &) {
 					LOGI("left the online game");
+					if (cfg.liveGame && cfg.liveGame == onlineGid) {   // a finished live game is not offered again
+						NetReply g = online.net.game(onlineGid);
+						if (g.ok && g.json["status"].str() == "done") { cfg.liveGame = 0; saveConfig(cfg); }
+					}
 					onlineGid = 0;
 					run = true;
 				}
@@ -731,6 +780,7 @@ int main(int argc, char **argv) {
 		fe.setTickHook(nullptr);
 #ifdef JONES_TEST_BUILD
 		recorder.interrupt();
+		recSaves = nullptr; recKey = nullptr;
 #endif
 	}
 	return 0;

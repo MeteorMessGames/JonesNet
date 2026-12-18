@@ -23,6 +23,12 @@ struct OnlineSession {
 
 std::vector<int> seatAvatars(const Json &seats);   // the character each seat plays (duplicates get the next free one)
 
+// The reconnect screen (the store's computer, SdlFrontend::reconnectScreen), shown at start when this copy's last live
+// game is still on (or has just ended): who it is with, what has become of this player's seat (held for N seconds, a bot playing) and Reconnect / Not now, or
+// Continue for a finished game. view: the game's view (NetClient::game); fetch (optional) gets a fresh one every few
+// seconds. Returns 0 Reconnect, 1 Not now, 2 the game is over.
+int reconnectOffer(SdlFrontend &fe, const Json &view, const std::function<NetReply()> &fetch);
+
 // `persist` is called whenever savedName/savedToken change.
 void onlineMenu(SdlFrontend &fe, OnlineSession &s, const std::function<void()> &persist);
 

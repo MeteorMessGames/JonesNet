@@ -79,7 +79,14 @@ void registerKernels(Vm &vm) {
 	vm.setKernel("RespondsTo", [](Vm &v, int, Value *a) {
 		return I(v.respondsTo(a[0], a[1].off) ? 1 : 0);
 	});
-	vm.setKernel("DisposeScript", [](Vm &, int, Value *) { return Value(); }); // scripts stay resident for now
+	// DisposeScript: scripts stay resident; from replay rules 5 the next load starts the script afresh (Vm::disposeScript),
+	// and the result is the second argument or the value before the call, as the original's (a building's dialog returns
+	// its answer through it). Before rules 5: nothing, and 0.
+	vm.setKernel("DisposeScript", [](Vm &v, int argc, Value *a) {
+		if (v.compatRev < 5) return Value();
+		v.disposeScript(a[0].off);
+		return argc > 1 ? a[1] : v.acc();
+	});
 	vm.setKernel("Load", [](Vm &, int, Value *) { return Value(); });          // resources load on demand
 	vm.setKernel("UnLoad", [](Vm &, int, Value *) { return Value(); });
 }

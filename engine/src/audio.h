@@ -119,6 +119,9 @@ public:
 	// The clip being spoken now (its audio number), or -1.
 	int speechNumber() { return speechPosition() >= 0 ? _speechNum : -1; }
 	bool silentLines = true;   // floppy speech data: lines take their spoken time in silence (off in online games, which keep 0.7.1's timing)
+	// Online games: every line lasts its CD length (cdaudio.map), whatever the speech output, speech data or disc image,
+	// because the game waits on it and every client must wait alike. The sound itself plays as the output can.
+	bool cdLineLengths = false;
 	int talkerClip = -1;   // the last clip lip-synced to a talker (DoSync start): the floppy printed those lines with the bubble's tail at the talker
 	void speechVolume(int v) { _speechVol = v < 0 ? 0 : v > 127 ? 127 : v; }
 	// Speech output type: "dac-sb", "dac-tandy", "dac-ps1", "dac-disney"
@@ -181,6 +184,9 @@ private:
 	bool _cdMode = false;
 	std::string _cdBin; uint64_t _cdStart = 0; bool _cdProbed = false;
 	std::map<int, SpeechMap> _cdMap;
+	bool _cdMapLoaded = false;
+	void loadCdMap();
+	int speechPlayOutput(int number);         // speechPlay as the speech output has it
 	size_t _speechPos = 0;               // in source samples
 	double _speechFrac = 0;
 	bool _speechOn = false, _speechPaused = false;
