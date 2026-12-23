@@ -27,6 +27,7 @@
 namespace jones {
 
 struct OnlineLeave {};   // thrown out of the VM to go back to the title/menu (the game stays on the server)
+struct OnlineRejoin {};  // thrown out of the VM to load the same online game again from the server's turns
 
 // The active player's state for the test control channel's "status" (server/standin.py drives a client by it).
 // Online every status has it; offline only with JONES_STATUS_PLAYER (a debugging switch).
@@ -60,6 +61,16 @@ inline std::string playerStatus(Vm *vm) {
 				if (!it.isZero() && vm->send(it, "quantity").s() >= vm->send(it, "unitsToGraduate").s()) deg += (deg.empty() ? "" : ",") + std::to_string(vm->send(it, "indexNum").s());
 			}
 			st += " degrees=" + (deg.empty() ? std::string("-") : deg);
+			// Hi-Tech U's own rule (university.sc): a class can be taken while enrollments > degrees + courses in
+			// progress, or == with this course in progress. The bot enrolls by it.
+			std::string prog;
+			if (!edu.isZero()) for (int i = 0, n = vm->send(edu, "size").s(); i < n; i++) {
+				Value it = vm->send(edu, "at", {I(i)});
+				if (it.isZero()) continue;
+				const int q = vm->send(it, "quantity").s();
+				if (q > 0 && q < vm->send(it, "unitsToGraduate").s()) prog += (prog.empty() ? "" : ",") + std::to_string(vm->send(it, "indexNum").s());
+			}
+			st += " numdeg=" + prop("numDegrees") + " inprog=" + (prog.empty() ? std::string("-") : prog);
 		} catch (const VmError &) {}
 		if (getenv("JONES_STATUS_PLAYER") && !p.isZero()) {   // debugging: every property of the active player, by name
 			Obj *o = vm->objectAt(p);
@@ -194,11 +205,14 @@ private:
 					if (_jobs.empty()) j.n = -1; else { j = _jobs.front(); _jobs.pop_front(); }
 				}
 				if (j.n < 0) { std::this_thread::sleep_for(std::chrono::milliseconds(30)); continue; }
-				for (int tries = 0; _outRun && tries < 3; tries++) {
+				// Until it is through: a chunk dropped here left the others stuck until the whole turn was saved (they
+				// cannot skip a missing chunk). The server stores a repeated chunk once, so sending it again is safe.
+				for (int tries = 0; _outRun; tries++) {
 					NetReply r = net.live(gid, j.base, j.n, j.upto, j.log);
 					if (r.ok) break;
 					if (r.status == 409 || r.status == 413) { _outRun = false; break; }   // not our turn any more / too big: the stream is over
-					std::this_thread::sleep_for(std::chrono::milliseconds(300));
+					if (tries == 2) LOGW("online %d: live moves %d not sent yet (%s); trying again", gid, j.n, r.message.c_str());
+					std::this_thread::sleep_for(std::chrono::milliseconds(tries < 5 ? 300 : 1000));
 				}
 			}
 		});
@@ -304,13 +318,14 @@ private:
 				_inEv.clear(); _inMv.clear();
 				fin = _inFinished; restart = _inRestart; caught = _inCaught; horizon = _inHorizon;
 			}
-			if (restart) { stopIn(); fail(_names[_seg % _names.size()] + " started the turn again. Rejoin the game to catch up."); }
+			if (restart) { stopIn(); rejoin(_names[_seg % _names.size()] + " started the turn again"); }
 			if (fin) { finishLive(); return; }
 			if (caught && poll <= horizon) break;
 			stalled = true;
 			holdNotice(t0);
 			InputEvent e;
 			_fe.pollRaw(e);
+			_fe.servicePeek();   // a look at the game's goal meter or statistics while the moves are on their way
 			SDL_Delay(4);
 		}
 		endHold();
@@ -319,7 +334,16 @@ private:
 		if (!_fast && behind > 300) { setFast(true); LOGI("online %d: catching up with the live turn (%ld polls behind)", _gid, behind); }
 		else if (_fast && behind < 60) setFast(false);
 		if (!_fast && stalled && SDL_GetTicks64() - t0 > 100) { _fe.setTurbo(true); _fe.setTurbo(false); }   // restart pacing from here instead of catching up in a burst
+		// A little behind (the player's game paused to load speech, then ran on; the moves came late): play about 20%
+		// faster until back within a second, so the delay doesn't stay for the rest of the turn. Above 300 polls the
+		// fast-forward above takes over.
+		if (!_fast && !stalled) {
+			if (!_hurrying && behind > 100) { _hurrying = true; LOGI("online %d: %ld polls behind the player; speeding up a little", _gid, behind); }
+			else if (_hurrying && behind < 50) _hurrying = false;
+			if (_hurrying) _fe.hurry(3);
+		}
 	}
+	bool _hurrying = false;
 
 	// Held for more than a second: say so on the picture (a still picture with stopped music looks like a hang).
 	std::string _waitingFor;
@@ -343,11 +367,22 @@ private:
 	}
 
 	// The turn is on the server: swap the stream for the recorded turn (same prefix, complete).
+	// A turn finished by someone else (a stand-in bot taking over from an away player starts it afresh) does not
+	// begin with the moves already played here: the game is loaded again, up to date, instead.
 	void finishLive() {
 		stopIn();
+		Seg played = std::move(_hist.back());
 		_hist.pop_back();
 		_liveWatch = false;
 		if (!fetch() || _hist.size() <= _seg) fail("Could not load the turn that was just played.");
+		const Seg &rec = _hist[_seg];
+		bool same = played.ev.size() <= rec.ev.size() && played.mv.size() <= rec.mv.size();
+		for (size_t i = 0; same && i < played.ev.size(); i++) {
+			const Ev &a = played.ev[i], &b = rec.ev[i];
+			same = a.poll == b.poll && a.type == b.type && a.msg == b.msg && a.mods == b.mods && a.x == b.x && a.y == b.y;
+		}
+		for (size_t i = 0; same && i < played.mv.size(); i++) same = played.mv[i].poll == rec.mv[i].poll && played.mv[i].x == rec.mv[i].x && played.mv[i].y == rec.mv[i].y;
+		if (!same) rejoin(_names[_seg % _names.size()] + "'s turn was played again from its start" + (_sBot ? " by a stand-in bot" : ""));
 	}
 	void waitFinished() {
 		uint64_t t0 = SDL_GetTicks64();
@@ -358,6 +393,7 @@ private:
 			holdNotice(t0);
 			InputEvent e;
 			_fe.pollRaw(e);
+			_fe.servicePeek();
 			SDL_Delay(5);
 		}
 		endHold();
@@ -431,6 +467,7 @@ private:
 		} catch (const VmError &) { return false; }
 	}
 	bool _winAnswered = false;
+	int _turnWeek = 0;
 	int _winWait = 0;
 	long _winAt = -1000;
 	bool _winNow = false;
@@ -469,6 +506,13 @@ private:
 		printf("replay check: %s\n", m.c_str());
 		fflush(stdout);
 		std::_Exit(code);
+	}
+
+	// The game is loaded again from the server (the same as rejoining it from the menu), with a notice why.
+	[[noreturn]] void rejoin(const std::string &why) {
+		if (verifyRun()) fail(why);
+		LOGI("online %d: %s; loading the game again to catch up", _gid, why.c_str());
+		throw OnlineRejoin();   // no notice box: it would wait for a click, and the catch-up shows on screen anyway
 	}
 
 	[[noreturn]] void fail(const std::string &m) {
@@ -596,7 +640,8 @@ private:
 			NetReply r;
 			std::atomic<bool> finished{false};
 			std::thread sender([&, net = _net]() mutable { r = net.postTurn(_gid, (int)_seg, st, sum, final); finished = true; });
-			try { _fe.sendingScreen([&]() { return finished.load(); }); } catch (...) { sender.join(); throw; }
+			// live: no SENDING TURN screen, the game just goes on (the screen only if the server takes over 1.5 s)
+			try { _fe.sendingScreen([&]() { return finished.load(); }, _h.live ? 0 : 3000, _h.live ? 1500 : 0); } catch (...) { sender.join(); throw; }
 			sender.join();
 			if (r.ok) { LOGI("online %d: turn %zu uploaded (%zu events, %zu bytes)%s", _gid, _seg + 1, _liveSeg.ev.size(), st.size(), final ? " - final" : ""); return; }
 			if (r.status == 409 || r.status == 413) fail("The server did not accept your turn: " + r.message);
@@ -746,7 +791,8 @@ private:
 		if ((int)seat == _my && loadPartial()) {
 			_mode = Resume;
 			_watch = false; _realtime = false; _liveWatch = false;
-			_px = 160; _py = 100;
+			// _px/_py stay where the turns replayed before left the pointer, as for the player who began this turn and for
+			// every replay of it (moving it made the resumed game differ from the recorded one before its first move)
 			_fast = true;
 			_fe.setTurbo(true);
 			if (_h.mute) _h.mute(true);
@@ -943,6 +989,7 @@ private:
 			if (!a.isZero()) {
 				if (_cur.isZero()) _cur = a;
 				else if (a != _cur) { _cur = a; endSegment(poll); return; }
+				_turnWeek = _vm->global(372).s();   // the week of the turn being played (the game-over screen names it)
 			}
 		}
 		if (_mode == Replay && _seg < _hist.size() && poll > _hist[_seg].end + 1200)
@@ -982,7 +1029,19 @@ private:
 		int w = _seg > _names.size() ? winnerSeat() : -1;   // the winner's turn was the last one: the game is over
 		if (w >= 0) {
 			LOGI("online %d: game over after turn %zu, winner seat %d", _gid, _seg, w);
-			if (_h.notice) _h.notice("GAME OVER\n" + _names[w] + " reached all four goals and wins!");
+			{   // the final standings: every player's four goals, as the goal screen counts them
+				std::vector<SdlFrontend::Standing> rows;
+				for (size_t i = 0; i < _names.size(); i++) {
+					PInfo pi = readPlayer(i);
+					SdlFrontend::Standing st;
+					st.name = _names[i];
+					st.winner = (int)i == w;
+					for (int g = 0; g < 4; g++) st.pct[g] = !pi.ok ? 0 : pi.goal[g] <= 0 ? 100 : std::min(100, std::max(0, pi.stat[g] * 100 / pi.goal[g]));
+					rows.push_back(st);
+				}
+				if (_h.mute) _h.mute(false);
+				_fe.gameOverScreen(_names[w], _turnWeek > 0 ? _turnWeek : _vm->global(372).s(), rows);
+			}
 			throw OnlineLeave();
 		}
 		if (_seg == _names.size()) _cur = _vm->global(302);   // play starts: follow the active player from here

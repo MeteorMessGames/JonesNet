@@ -6,6 +6,7 @@ extern "C" {
 #include "crt/crt_gpu.h"
 }
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 
 namespace jones {
@@ -121,6 +122,84 @@ void SdlFrontend::setSkin(const SkinImage &board, const SkinImage avatars[4]) {
 	for (int i = 0; i < 4; i++) _av[i] = makeTexture(avatars[i]);
 }
 
+void SdlFrontend::setGameOverArt(const SkinImage &logo, const SkinImage &jones, const SkinImage stars[5]) {
+	auto make = [&](SDL_Texture *&t, const SkinImage &im) { if (t) SDL_DestroyTexture(t); t = makeTexture(im); if (t) SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND); };
+	make(_goLogo, logo); _goLogoW = logo.w; _goLogoH = logo.h;
+	make(_goJones, jones); _goJonesW = jones.w; _goJonesH = jones.h;
+	for (int i = 0; i < 5; i++) make(_goStar[i], stars[i]);
+	_goStarW = stars[0].w; _goStarH = stars[0].h;
+}
+
+void SdlFrontend::gameOverScreen(const std::string &winner, int week, const std::vector<Standing> &rows) {
+	const int W = 640, H = 480;
+	int prevW = 0, prevH = 0;
+	currentLogical(prevW, prevH);
+	hostLogical(W, H);
+	struct CursorShown { int prev = SDL_ShowCursor(SDL_QUERY); CursorShown() { SDL_ShowCursor(SDL_ENABLE); } ~CursorShown() { SDL_ShowCursor(prev); } } cursorShown;
+	struct CtlMenuGone { std::string &m; std::string before; ~CtlMenuGone() { m = before; } } ctlMenuGone{_ctlMenu, _ctlMenu};
+	const SDL_Rect P{14, 10, 612, 460}, ok{240, P.y + P.h - 52, 160, 36};
+	// Game pixels are 1:1.2: every picture is drawn 1.2 times as tall as wide.
+	const int logoW = _goLogoW * 3 / 2, logoH = _goLogoH * 9 / 5, jW = _goJonesW * 2, jH = _goJonesH * 12 / 5, sW = _goStarW * 3, sH = _goStarH * 18 / 5;
+	const int logoX = 320 - logoW / 2, logoY = P.y + 62;
+	const int jlX = logoX - jW - 14, jrX = logoX + logoW + 14, jY = logoY + 14;
+	const SDL_Point stars[8] = {{36, logoY + 10}, {50, logoY + 120}, {30, logoY + 190}, {jlX + 20, logoY - 2}, {jrX + 70, logoY - 2}, {586, logoY + 30}, {570, logoY + 140}, {596, logoY + 200}};
+	const uint64_t t0 = SDL_GetTicks64();
+	bool done = false, down = false;
+	while (!done) {
+		ctlPoll();
+		_ctlMenu = "menu GAME OVER\n> [0] OK\n";
+		if (!_ctlPick.empty()) { _ctlPick.clear(); done = true; }
+		SDL_Event ev;
+		while (SDL_PollEvent(&ev)) {
+			if (ev.type == SDL_QUIT) { _quit = true; applyLogicalSize(); throw QuitRequested(); }
+			if (ev.type == SDL_KEYDOWN) {
+				SDL_Keycode k = ev.key.keysym.sym;
+				if (k == SDLK_F11) { toggleFullscreen(); hostLogical(W, H); }
+				else if (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_ESCAPE || k == SDLK_SPACE) done = true;
+			}
+			if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) down = true;
+			if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT && down) done = true;   // a click anywhere: OK
+		}
+		const uint64_t now = SDL_GetTicks64();
+		if (_board) drawBackdrop(); else { SDL_SetRenderDrawColor(_ren, 8, 10, 24, 255); SDL_RenderClear(_ren); }
+		panelBox(_ren, P);
+		titleBar(_ren, P, "GAME OVER");
+		if (_goLogo) { SDL_Rect d{logoX, logoY, logoW, logoH}; SDL_RenderCopy(_ren, _goLogo, nullptr, &d); }
+		if (_goJones) {   // Jones leaps up and down a little either side of the logo
+			const int bob = (int)(6 * std::sin((now - t0) / 260.0));
+			SDL_Rect l{jlX, jY - bob, jW, jH}, r{jrX, jY + bob, jW, jH};
+			SDL_RenderCopyEx(_ren, _goJones, nullptr, &l, 0, nullptr, SDL_FLIP_HORIZONTAL);
+			SDL_RenderCopy(_ren, _goJones, nullptr, &r);
+		}
+		for (int i = 0; i < 8; i++) {   // the stars change colour, each at its own pace (as in the win scene)
+			SDL_Texture *t = _goStar[(i + (int)((now - t0) / (180 + 40 * (i % 3)))) % 5];
+			if (t) { SDL_Rect d{stars[i].x, stars[i].y, sW, sH}; SDL_RenderCopy(_ren, t, nullptr, &d); }
+		}
+		int y = logoY + logoH + 26;
+		const std::string head = winner + " WINS!";
+		centerText(_ren, 320, y, head, textW(head, 4) <= P.w - 40 ? 4 : 3, kInk); y += 40;
+		const std::string sub = "ALL FOUR GOALS REACHED IN WEEK " + std::to_string(week);
+		centerText(_ren, 320, y, sub, 2, kGrey); y += 30;
+		const int x0 = 52, colX = x0 + 190, colW = 96;
+		fill(_ren, SDL_Rect{x0 - 10, y - 8, W - 2 * x0 + 20, 32 + 20 * (int)rows.size()}, kCard);
+		boldText(_ren, x0, y, "PLAYER", 2, kInk);
+		static const char *cols[4] = {"MONEY", "HAPPY", "EDUC", "CAREER"};
+		for (int i = 0; i < 4; i++) boldText(_ren, colX + i * colW, y, cols[i], 2, kInk);
+		for (size_t r = 0; r < rows.size(); r++) {
+			const int yy = y + 24 + 20 * (int)r;
+			const SDL_Color c = rows[r].winner ? kGreen : kInk;
+			std::string n = rows[r].name.substr(0, 14);
+			boldText(_ren, x0, yy, n, 2, c);
+			for (int i = 0; i < 4; i++) boldText(_ren, colX + i * colW, yy, std::to_string(rows[r].pct[i]) + "%", 2, c);
+		}
+		SDL_Color tc = tealButton(_ren, ok, true);
+		centerText(_ren, ok.x + ok.w / 2, ok.y + 11, "OK", 2, tc);
+		show();
+		SDL_Delay(16);
+	}
+	restoreLogical(prevW, prevH);
+}
+
 void SdlFrontend::setComputer(const SkinImage &im, bool smooth) {
 	if (_computer) { SDL_DestroyTexture(_computer); _computer = nullptr; }
 	const char *old = SDL_GetHint(SDL_HINT_RENDER_SCALE_QUALITY);
@@ -133,8 +212,68 @@ void SdlFrontend::setComputer(const SkinImage &im, bool smooth) {
 
 // Full-screen host screens draw at 640x480; put back whatever the caller had (the game's own mapping, or an enclosing
 // menu's 640x480), or the game would read every click at the wrong place afterwards.
+// Host screens (menus, lobby, reconnect, update screens, newspaper) draw at 640x480. With a CRT filter on they draw
+// into a 640x480 picture instead of the window, and show() runs it through the same CRT filter as the game: every
+// screen looks like it is on the same monitor. The window keeps the 640x480 logical size, so SDL maps the mouse as
+// before; the filtered picture fills exactly that letterbox.
+void SdlFrontend::hostLogical(int w, int h) {
+	if (SDL_GetRenderTarget(_ren)) SDL_SetRenderTarget(_ren, nullptr);
+	_hostOn = false;
+	if (w <= 0 || h <= 0) return;
+	SDL_RenderSetLogicalSize(_ren, w, h);
+	if (_crtMode == 0 || w != 640 || h != 480) return;
+	if (!_hostTex) {
+		_hostTex = SDL_CreateTexture(_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, 640, 480);
+		if (!_hostTex) return;
+	}
+	if (SDL_SetRenderTarget(_ren, _hostTex) == 0) _hostOn = true;
+}
+
+// The logical size a host screen puts back when it closes (SDL reports the picture's own size while drawing into it).
+void SdlFrontend::currentLogical(int &w, int &h) {
+	if (_hostOn) { w = 640; h = 480; return; }
+	SDL_RenderGetLogicalSize(_ren, &w, &h);
+}
+
+// show() for a host frame drawn into _hostTex: the CRT filter over it, into the window's 640x480 letterbox.
+void SdlFrontend::presentHost() {
+	const int SW = 640, SH = 480;
+	_hostPx.resize((size_t)SW * SH);
+	bool got = SDL_RenderReadPixels(_ren, nullptr, SDL_PIXELFORMAT_ARGB8888, _hostPx.data(), SW * 4) == 0;
+	SDL_SetRenderTarget(_ren, nullptr);
+	SDL_RenderSetLogicalSize(_ren, 0, 0);   // window pixels while the filtered picture is put up
+	int dw = 0, dh = 0;
+	SDL_GetRendererOutputSize(_ren, &dw, &dh);
+	float k = std::min((float)dw / SW, (float)dh / SH);
+	SDL_Rect dst{0, 0, std::max(2, (int)(SW * k)), std::max(2, (int)(SH * k))};
+	dst.x = (dw - dst.w) / 2; dst.y = (dh - dst.h) / 2;
+	SDL_SetRenderDrawColor(_ren, 0, 0, 0, 255);
+	SDL_RenderClear(_ren);
+	if (got) {
+		crt_set_aspect(1.0f); crt_set_integer(false); crt_set_scale(0);   // square pixels, filling the letterbox
+		SDL_Texture *t = nullptr;
+		if (!crt_gpu_failed()) t = (SDL_Texture *)crt_gpu_render(_ren, _hostPx.data(), SW, SH, dst.w, dst.h, false);
+		if (!t) {
+			_hostOut.resize((size_t)dst.w * dst.h);
+			crt_render(_hostOut.data(), dst.w, dst.h, _hostPx.data(), SW, SH, false);
+			if (!_hostOutTex || _hostOutW != dst.w || _hostOutH != dst.h) {
+				if (_hostOutTex) SDL_DestroyTexture(_hostOutTex);
+				_hostOutTex = SDL_CreateTexture(_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, dst.w, dst.h);
+				_hostOutW = dst.w; _hostOutH = dst.h;
+			}
+			if (_hostOutTex) { SDL_UpdateTexture(_hostOutTex, nullptr, _hostOut.data(), dst.w * 4); t = _hostOutTex; }
+		}
+		crt_set_aspect(_square ? 1.0f : 1.0f / 1.2f); crt_set_integer(_crtMode == 0); crt_set_scale(_scaleSel);   // the game's settings again
+		if (t) SDL_RenderCopy(_ren, t, nullptr, &dst);
+	}
+	presentWindow();
+	SDL_RenderSetLogicalSize(_ren, SW, SH);
+	if (SDL_SetRenderTarget(_ren, _hostTex) != 0) _hostOn = false;
+}
+
 void SdlFrontend::restoreLogical(int w, int h) {
-	if (w > 0 && h > 0) { SDL_RenderSetLogicalSize(_ren, w, h); return; }
+	if (w > 0 && h > 0) { hostLogical(w, h); return; }
+	hostLogical(0, 0);
 	applyLogicalSize();
 	SDL_SetRenderDrawBlendMode(_ren, SDL_BLENDMODE_NONE);
 	dirtyFrame();
@@ -147,11 +286,11 @@ struct SystemCursor {
 	~SystemCursor() { SDL_ShowCursor(prev); }
 };
 
-void SdlFrontend::sendingScreen(const std::function<bool()> &done, int minMs) {
+void SdlFrontend::sendingScreen(const std::function<bool()> &done, int minMs, int quietMs) {
 	const int W = 640, H = 480;
 	int prevW = 0, prevH = 0;
-	SDL_RenderGetLogicalSize(_ren, &prevW, &prevH);
-	SDL_RenderSetLogicalSize(_ren, W, H);
+	currentLogical(prevW, prevH);
+	hostLogical(W, H);
 	SDL_ShowCursor(SDL_DISABLE);
 	const uint64_t t0 = SDL_GetTicks64();
 	const int kPicW = 68, kPicH = 55;   // the original picture: its monitor glass is x 29..47, y 8..22
@@ -160,6 +299,7 @@ void SdlFrontend::sendingScreen(const std::function<bool()> &done, int minMs) {
 		try { while (pollRaw(drop)) {} } catch (...) { throw; }
 		uint64_t now = SDL_GetTicks64();
 		if (now - t0 >= (uint64_t)minMs && done()) break;
+		if (now - t0 < (uint64_t)quietMs) { SDL_Delay(5); continue; }   // the game picture stays: nothing drawn yet
 		SDL_SetRenderDrawBlendMode(_ren, SDL_BLENDMODE_NONE);
 		fill(_ren, SDL_Rect{0, 0, W, H}, SDL_Color{184, 208, 248, 255});
 		frame(_ren, SDL_Rect{8, 8, W - 16, H - 16}, SDL_Color{29, 44, 82, 255}, 3);
@@ -200,8 +340,8 @@ static void drawTextF(SDL_Renderer *r, float x, float y, const std::string &t, f
 bool SdlFrontend::computerScreen(const std::function<bool(ComputerState &)> &step, bool cancellable) {
 	const int W = 640, H = 480;
 	int prevW = 0, prevH = 0;
-	SDL_RenderGetLogicalSize(_ren, &prevW, &prevH);
-	SDL_RenderSetLogicalSize(_ren, W, H);
+	currentLogical(prevW, prevH);
+	hostLogical(W, H);
 	SystemCursor cursorShown;
 	const int kPicW = 68, kPicH = 55;   // the original picture: its monitor glass is x 29..47, y 8..22
 	const SDL_Color navy{29, 44, 82, 255};
@@ -268,8 +408,8 @@ bool SdlFrontend::computerScreen(const std::function<bool(ComputerState &)> &ste
 int SdlFrontend::reconnectScreen(const std::function<void(ReconnectState &)> &refresh) {
 	const int W = 640, H = 480;
 	int prevW = 0, prevH = 0;
-	SDL_RenderGetLogicalSize(_ren, &prevW, &prevH);
-	SDL_RenderSetLogicalSize(_ren, W, H);
+	currentLogical(prevW, prevH);
+	hostLogical(W, H);
 	SystemCursor cursorShown;
 	const int kPicW = 68, kPicH = 55;   // the original picture: its monitor glass is x 29..47, y 8..22
 	const SDL_Color navy{29, 44, 82, 255}, soft{60, 74, 120, 255}, glow{20, 110, 50, 255}, ink{93, 255, 138, 255};
@@ -307,7 +447,7 @@ int SdlFrontend::reconnectScreen(const std::function<void(ReconnectState &)> &re
 			if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) { int h = hit(ev.button.x, ev.button.y); if (h >= 0) chosen = h; }
 			if (ev.type == SDL_KEYDOWN) {
 				SDL_Keycode k = ev.key.keysym.sym;
-				if (k == SDLK_F11) { toggleFullscreen(); SDL_RenderSetLogicalSize(_ren, W, H); }
+				if (k == SDLK_F11) { toggleFullscreen(); hostLogical(W, H); }
 				else if (k == SDLK_ESCAPE) chosen = last();
 				else if (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE) chosen = sel;
 				else if (nb && (k == SDLK_RIGHT || k == SDLK_TAB || k == SDLK_DOWN)) sel = (sel + 1) % nb;
@@ -362,8 +502,8 @@ int SdlFrontend::reconnectScreen(const std::function<void(ReconnectState &)> &re
 void SdlFrontend::newspaper(const std::vector<Edition> &editions) {
 	const int W = 640, H = 480;
 	int prevW = 0, prevH = 0;
-	SDL_RenderGetLogicalSize(_ren, &prevW, &prevH);
-	SDL_RenderSetLogicalSize(_ren, W, H);
+	currentLogical(prevW, prevH);
+	hostLogical(W, H);
 	SystemCursor cursorShown;
 	const SDL_Color paper{239, 233, 216, 255}, newsInk{29, 26, 22, 255}, faded{92, 84, 70, 255};
 	const SDL_Rect page{36, 12, W - 72, H - 24};
@@ -413,7 +553,7 @@ void SdlFrontend::newspaper(const std::vector<Edition> &editions) {
 				else if (k == SDLK_UP) scroll -= 24;
 				else if (k == SDLK_PAGEDOWN) scroll += bottom - top - 24;
 				else if (k == SDLK_PAGEUP) scroll -= bottom - top - 24;
-				else if (k == SDLK_F11) { toggleFullscreen(); SDL_RenderSetLogicalSize(_ren, W, H); }
+				else if (k == SDLK_F11) { toggleFullscreen(); hostLogical(W, H); }
 			}
 		}
 		scroll = std::max(0, std::min(scroll, maxScroll));
@@ -486,7 +626,7 @@ void SdlFrontend::menu(const std::string &title, const std::function<void(std::v
 	const int W = 640, H = 480;
 	int scale = 2, lineH = gs ? 24 : 20;   // game style grows both to fill the screen
 	struct CtlMenuGone { std::string &m; std::string before; ~CtlMenuGone() { m = before; } } ctlMenuGone{_ctlMenu, _ctlMenu};
-	SDL_RenderSetLogicalSize(_ren, W, H);
+	hostLogical(W, H);
 	SystemCursor cursorShown;
 	std::vector<MenuRow> rows;
 	std::vector<int> vis, cards;   // vis: display position -> row index (player cards are not list rows in game style)
@@ -532,7 +672,7 @@ void SdlFrontend::menu(const std::string &title, const std::function<void(std::v
 			lastTick = SDL_GetTicks64();
 			int t = tick();
 			if (t == 2) done = true;
-			else if (t == 1) { SDL_RenderSetLogicalSize(_ren, W, H); rebuild(); if (sel >= (int)vis.size()) sel = (int)vis.size() - 1; if (sel < 0) sel = 0; }
+			else if (t == 1) { hostLogical(W, H); rebuild(); if (sel >= (int)vis.size()) sel = (int)vis.size() - 1; if (sel < 0) sel = 0; }
 		}
 		auto rowAt = [&](int y) { return (y - listTop + 4) / lineH + scroll; };
 		const bool compact = gs && _compact;
@@ -587,7 +727,7 @@ void SdlFrontend::menu(const std::string &title, const std::function<void(std::v
 			if (ev.type == SDL_KEYDOWN) {
 				SDL_Keycode k = ev.key.keysym.sym;
 				int n = (int)vis.size();
-				if (k == SDLK_F11) { toggleFullscreen(); SDL_RenderSetLogicalSize(_ren, W, H); }
+				if (k == SDLK_F11) { toggleFullscreen(); hostLogical(W, H); }
 				else if (k == SDLK_ESCAPE || k == SDLK_F6) done = true;
 				else if (n == 0) {}
 				else if (compact && (k == SDLK_RIGHT || k == SDLK_d || k == SDLK_TAB)) { int guard = n; do sel = (sel + 1) % n; while (!rows[vis[sel]].selectable && guard-- > 0); }
@@ -616,7 +756,7 @@ void SdlFrontend::menu(const std::string &title, const std::function<void(std::v
 		if (dragRow >= 0 && dragPct >= 0 && dragRow < (int)vis.size()) { delta = dragPct - rows[vis[dragRow]].meter; dragPct = -1; if (delta != 0) clicked = dragRow; }
 		if (dragEnding) { dragRow = -1; dragEnding = false; }
 		if (clicked >= 0 && clicked < (int)vis.size() && act(vis[clicked], delta)) done = true;
-		if (clicked >= 0) SDL_RenderSetLogicalSize(_ren, W, H);   // display changes reset the logical size
+		if (clicked >= 0) hostLogical(W, H);   // display changes reset the logical size
 		if (clicked >= 0 && !done) { rebuild(); if (sel >= (int)vis.size()) sel = 0; }
 		int visible = std::min((int)vis.size(), maxVisible);
 		if (sel < scroll) scroll = sel;
@@ -794,8 +934,8 @@ void SdlFrontend::menu(const std::string &title, const std::function<void(std::v
 int SdlFrontend::pickAvatar(const std::string &title, int current) {
 	const int W = 640, H = 480;
 	int prevW = 0, prevH = 0;
-	SDL_RenderGetLogicalSize(_ren, &prevW, &prevH);
-	SDL_RenderSetLogicalSize(_ren, W, H);
+	currentLogical(prevW, prevH);
+	hostLogical(W, H);
 	SystemCursor cursorShown;
 	int sel = current < 0 || current > 3 ? 0 : current, result = -2;
 	const int cw = 112, gap = 12, x0 = W / 2 - (4 * cw + 3 * gap) / 2, cy = 92, ch = 230;
@@ -813,7 +953,7 @@ int SdlFrontend::pickAvatar(const std::string &title, int current) {
 			}
 			if (ev.type == SDL_KEYDOWN) {
 				SDL_Keycode k = ev.key.keysym.sym;
-				if (k == SDLK_F11) { toggleFullscreen(); SDL_RenderSetLogicalSize(_ren, W, H); }
+				if (k == SDLK_F11) { toggleFullscreen(); hostLogical(W, H); }
 				else if (k == SDLK_ESCAPE) result = -1;
 				else if (k == SDLK_LEFT) sel = (sel + 3) % 4;
 				else if (k == SDLK_RIGHT) sel = (sel + 1) % 4;
@@ -847,8 +987,8 @@ bool SdlFrontend::prompt(const std::string &title, const std::string &label, std
 	const int W = 640, H = 480;
 	const bool gs = gameStyle();
 	int prevW = 0, prevH = 0;
-	SDL_RenderGetLogicalSize(_ren, &prevW, &prevH);
-	SDL_RenderSetLogicalSize(_ren, W, H);
+	currentLogical(prevW, prevH);
+	hostLogical(W, H);
 	SDL_StartTextInput();
 	std::string text = value;
 	bool ok = false, done = false;
@@ -862,7 +1002,7 @@ bool SdlFrontend::prompt(const std::string &title, const std::string &label, std
 			}
 			if (ev.type == SDL_KEYDOWN) {
 				SDL_Keycode k = ev.key.keysym.sym;
-				if (k == SDLK_F11) { toggleFullscreen(); SDL_RenderSetLogicalSize(_ren, W, H); }
+				if (k == SDLK_F11) { toggleFullscreen(); hostLogical(W, H); }
 				else if (k == SDLK_ESCAPE) done = true;
 				else if (k == SDLK_RETURN || k == SDLK_KP_ENTER) { ok = true; done = true; }
 				else if (k == SDLK_BACKSPACE && !text.empty()) text.pop_back();
@@ -1007,6 +1147,15 @@ void SdlFrontend::toggleFullscreen() {
 void SdlFrontend::dirtyFrame() { presentCrt(); }
 
 void SdlFrontend::presentCrt() {
+	if (SDL_GetRenderTarget(_ren)) { SDL_SetRenderTarget(_ren, nullptr); _hostOn = false; }
+	// The game's picture is drawn at the window's real size, and its mouse mapping (toGame) expects window points. A
+	// host screen's 640x480 logical size left behind (a menu closed in a way that put back the wrong size) would make
+	// SDL hand us 640x480 points instead, and the pointer would only cover part of the picture: put it back.
+	{
+		int lw = 0, lh = 0;
+		SDL_RenderGetLogicalSize(_ren, &lw, &lh);
+		if (lw || lh) { SDL_RenderSetLogicalSize(_ren, 0, 0); LOGI("game screen: a menu's %dx%d mouse mapping was left on; put back", lw, lh); }
+	}
 	int dw = 0, dh = 0;
 	SDL_GetRendererOutputSize(_ren, &dw, &dh);
 	if (dw < 2 || dh < 2) return;
@@ -1030,10 +1179,36 @@ void SdlFrontend::presentCrt() {
 	show();
 }
 
+// The window and its picture can change size at different moments (leaving fullscreen: the window shrinks first, or
+// last, depending on the system), and SDL works out its mouse mapping for host screens only when it is told the
+// window changed. So every present compares both sizes with the last ones seen and, when either moved, tells SDL
+// again (a size-changed event it handles itself: the window-to-picture ratio and the 640x480 letterbox).
+void SdlFrontend::syncWindowSize() {
+	int ww = 0, wh = 0, dw = 0, dh = 0;
+	SDL_GetWindowSize(_win, &ww, &wh);
+	SDL_GetRendererOutputSize(_ren, &dw, &dh);
+	if (ww == _seenWinW && wh == _seenWinH && dw == _seenOutW && dh == _seenOutH) return;
+	bool first = _seenWinW == 0;
+	_seenWinW = ww; _seenWinH = wh; _seenOutW = dw; _seenOutH = dh;
+	if (first || ww <= 0 || wh <= 0) return;
+	LOGI("window now %dx%d, picture %dx%d: mouse mapping updated", ww, wh, dw, dh);
+	SDL_Event e{};
+	e.type = SDL_WINDOWEVENT;
+	e.window.event = SDL_WINDOWEVENT_SIZE_CHANGED;
+	e.window.windowID = SDL_GetWindowID(_win);
+	e.window.data1 = ww; e.window.data2 = wh;
+	SDL_PushEvent(&e);
+}
+
 void SdlFrontend::toGame(int wx, int wy, int &gx, int &gy) const {
 	{
-		int dw = 0, dh = 0;
+		int dw = 0, dh = 0, ww = 0, wh = 0;
 		SDL_GetRendererOutputSize(_ren, &dw, &dh);
+		SDL_GetWindowSize(_win, &ww, &wh);
+		if (ww > 0 && wh > 0 && dw > 0 && dh > 0 && (ww != dw || wh != dh)) {   // mouse in window points, picture in pixels
+			wx = (int)((long long)wx * dw / ww);
+			wy = (int)((long long)wy * dh / wh);
+		}
 		float sx = 0, sy = 0;
 		if (!crt_map_point(dw, dh, kScreenW, kScreenH, false, (float)wx, (float)wy, &sx, &sy)) {
 			int x0, y0, w, h;   // outside the picture: clamp to its edge
@@ -1068,18 +1243,95 @@ static int sciKey(const SDL_KeyboardEvent &k) {
 	return 0;
 }
 
+// The open in-game chat box takes the keyboard and the mouse wheel; the mouse buttons and the pointer stay the game's.
+bool SdlFrontend::chatBoxEvent(const SDL_Event &ev) {
+	const size_t maxLen = 200;   // the server's limit
+	auto add = [&](const char *s) { for (; *s; s++) if ((unsigned char)*s >= 32 && (unsigned char)*s < 127 && _chatBox.text.size() < maxLen) _chatBox.text += *s; };
+	switch (ev.type) {
+	case SDL_TEXTINPUT: add(ev.text.text); return true;
+	case SDL_MOUSEWHEEL: _chatBox.scroll += ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -ev.wheel.y : ev.wheel.y; return true;
+	case SDL_KEYUP: return true;
+	case SDL_KEYDOWN: {
+		SDL_Keycode k = ev.key.keysym.sym;
+		if (k == SDLK_F11) return false;
+		if (k == SDLK_ESCAPE) { closeChat(); return true; }
+		if (k == SDLK_RETURN || k == SDLK_KP_ENTER) {
+			std::string t = _chatBox.text;
+			closeChat();
+			while (!t.empty() && t.back() == ' ') t.pop_back();
+			if (!t.empty() && _chatSend) { auto send = _chatSend; send(t); }
+			return true;
+		}
+		if (k == SDLK_BACKSPACE) { if (!_chatBox.text.empty()) _chatBox.text.pop_back(); return true; }
+		if (k == SDLK_PAGEUP) { _chatBox.scroll += 4; return true; }
+		if (k == SDLK_PAGEDOWN) { _chatBox.scroll -= 4; if (_chatBox.scroll < 0) _chatBox.scroll = 0; return true; }
+		if (k == SDLK_v && (ev.key.keysym.mod & KMOD_CTRL)) {
+			if (char *clip = SDL_GetClipboardText()) { add(clip); SDL_free(clip); }
+			return true;
+		}
+		return true;   // every other key belongs to the box while it is open (no game keys, no Tab skip)
+	}
+	default: return false;
+	}
+}
+
 void SdlFrontend::pump() {
+	log::beat();   // the window is being looked after: a still picture is not a hang (the watchdog needs this, not only new frames)
 	SDL_Event ev;
 	ctlPoll(); while (SDL_PollEvent(&ev)) {
 		InputEvent e;
+		if (_chatBox.open && chatBoxEvent(ev)) continue;
+		// Online, the middle and right buttons: on your own turn they are the game's (ctrl-click: the goal meter,
+		// shift-click: the statistics). While another player's turn plays the game takes no input: they open the same
+		// screens for a look that is undone afterwards (setPeek); without that, the middle button opens F1's screens.
+		// Online, F6 / F4: the goal meter / statistics, as the manual has them (= the middle / right button).
+		if (_chatKeys && !_gameMenu && ev.type == SDL_KEYDOWN && (ev.key.keysym.sym == SDLK_F6 || ev.key.keysym.sym == SDLK_F4)) {
+			const bool goals = ev.key.keysym.sym == SDLK_F6;
+			if (_ignoreInput) {
+				if (_peek) _peekWanted = goals ? 1 : 2;
+				else if (_hotkey && goals) _hotkey(1);
+			} else {
+				InputEvent c;
+				c.message = 0; c.modifiers = goals ? 4 : 3; c.x = _mx; c.y = _my;
+				c.type = 1; _queue.push_back(c);
+				c.type = 2; _queue.push_back(c);
+			}
+			continue;
+		}
+		if (_ignoreInput && _chatKeys && (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) &&
+		    (ev.button.button == SDL_BUTTON_MIDDLE || ev.button.button == SDL_BUTTON_RIGHT)) {
+			if (ev.type == SDL_MOUSEBUTTONDOWN) {
+				toGame(ev.button.x, ev.button.y, _mx, _my);
+				if (_peek) _peekWanted = ev.button.button == SDL_BUTTON_MIDDLE ? 1 : 2;
+				else if (_hotkey && ev.button.button == SDL_BUTTON_MIDDLE) _hotkey(1);
+			}
+			continue;
+		}
 		if (_ignoreInput && (ev.type == SDL_MOUSEMOTION || ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP || ev.type == SDL_TEXTINPUT ||
 		                     (ev.type == SDL_KEYDOWN && ev.key.keysym.sym != SDLK_F11 && ev.key.keysym.sym != SDLK_ESCAPE && !(_chatKeys && (ev.key.keysym.sym == SDLK_RETURN || ev.key.keysym.sym == SDLK_KP_ENTER || ev.key.keysym.sym == SDLK_F2 || ev.key.keysym.sym == SDLK_TAB))))) continue;   // the log drives the game
 		switch (ev.type) {
 		case SDL_QUIT: _quit = true; throw QuitRequested();
-		case SDL_MOUSEMOTION: toGame(ev.motion.x, ev.motion.y, _mx, _my); if (getenv("JDEBUG")) fprintf(stderr, "motion win %d,%d -> game %d,%d\n", ev.motion.x, ev.motion.y, _mx, _my); break;
+		case SDL_MOUSEMOTION:
+			toGame(ev.motion.x, ev.motion.y, _mx, _my);
+			if (getenv("JDEBUG")) fprintf(stderr, "motion win %d,%d -> game %d,%d\n", ev.motion.x, ev.motion.y, _mx, _my);
+			if (_hb.armed && _hb.inside(_mx, _my) != _hb.held) { _hb.held = !_hb.held; if (_hb.changed) _hb.changed(); }   // dragged off / back on
+			break;
 		case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP:
 			toGame(ev.button.x, ev.button.y, _mx, _my);
-			if (_chatKeys && _hotkey && ev.button.button == SDL_BUTTON_MIDDLE) { if (ev.type == SDL_MOUSEBUTTONDOWN) _hotkey(1); break; }   // online: the middle button opens everyone's goals and stats
+			if (ev.button.button == SDL_BUTTON_LEFT) {   // the host's button on a game screen: its clicks are not the game's
+				if (ev.type == SDL_MOUSEBUTTONDOWN && !_hb.armed && _hb.visible && _hb.inside(_mx, _my) && _hb.visible()) {
+					_hb.armed = _hb.held = true;
+					if (_hb.changed) _hb.changed();
+					break;
+				}
+				if (ev.type == SDL_MOUSEBUTTONUP && _hb.armed) {
+					const bool over = _hb.inside(_mx, _my);
+					_hb.armed = _hb.held = false;
+					if (_hb.changed) _hb.changed();
+					if (over && _hb.action) { auto a = _hb.action; a(); }
+					break;
+				}
+			}
 			e.type = ev.type == SDL_MOUSEBUTTONDOWN ? 1 : 2;
 			e.message = 0;
 			e.modifiers = ev.button.button == SDL_BUTTON_RIGHT ? 3 : ev.button.button == SDL_BUTTON_MIDDLE ? 4 : 0;   // right click = shift-click (statistics), middle click = ctrl-click (goals)
@@ -1088,6 +1340,9 @@ void SdlFrontend::pump() {
 			break;
 		case SDL_KEYDOWN: {
 			if (ev.key.keysym.sym == SDLK_F11) { toggleFullscreen(); break; }
+			if (_chatKeys && _chatSend && (ev.key.keysym.sym == SDLK_RETURN || ev.key.keysym.sym == SDLK_KP_ENTER)) {   // online: Enter opens the chat box over the game
+				closeChat(); _chatBox.open = true; SDL_StartTextInput(); break;
+			}
 			if (_hotkey && _chatKeys && (ev.key.keysym.sym == SDLK_RETURN || ev.key.keysym.sym == SDLK_KP_ENTER)) { _hotkey(2); break; }   // online: Enter = write a chat message
 			if (_hotkey && _chatKeys && ev.key.keysym.sym == SDLK_TAB) { _hotkey(4); break; }   // Tab = skip the move being watched
 			if (_hotkey && _chatKeys && ev.key.keysym.sym == SDLK_F2) { _hotkey(3); break; }                                              // F2 = chat log
@@ -1100,9 +1355,17 @@ void SdlFrontend::pump() {
 #ifdef JONES_TEST_BUILD
 			if (ev.key.keysym.sym == SDLK_F10) break;   // F10 = the recorder (setF10), never the game's
 #endif
-			if (_hotkey && !_gameMenu && ev.key.keysym.sym >= SDLK_F5 && ev.key.keysym.sym <= SDLK_F9) { _hotkey(ev.key.keysym.sym - SDLK_F5 + 5); break; }
+			// F5-F9 are the game's own (save, goals, restore, messages, restart), as in the original; the port's settings
+			// are under Esc / F12. Online, save, restore and restart would break the shared game: those stay off.
+			if (_chatKeys && (ev.key.keysym.sym == SDLK_F5 || ev.key.keysym.sym == SDLK_F7 || ev.key.keysym.sym == SDLK_F9)) break;
 			int k = sciKey(ev.key);
 			if (k) { e.type = 4; e.message = k; e.x = _mx; e.y = _my; _queue.push_back(e); }
+			break;
+		}
+		case SDL_MOUSEWHEEL: {   // a scrolling list (the Statistics screen): the wheel is its Up/Down arrows
+			if (_ignoreInput || !_wheelScrolls || !_wheelScrolls()) break;
+			int y = ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -ev.wheel.y : ev.wheel.y;
+			for (int i = 0; i < std::min(std::abs(y), 3); i++) { e.type = 4; e.message = y > 0 ? 0x4800 : 0x5000; e.x = _mx; e.y = _my; _queue.push_back(e); }
 			break;
 		}
 		case SDL_TEXTINPUT:
@@ -1178,6 +1441,32 @@ void SdlFrontend::setInputSource(std::function<bool(long, InputEvent &, int &, i
 	_queue.clear();
 }
 
+void SdlFrontend::beginPeek(PeekSave &s) {
+	s.polls = _polls; s.lastTicks = _lastTicks; s.start = _start; s.turbo = _turbo; s.ignoreInput = _ignoreInput; s.mx = _mx; s.my = _my;
+	s.queue = std::move(_queue); _queue.clear();
+	_peeking = true;
+	_turbo = false;
+	_ignoreInput = false;
+	_start = (int64_t)SDL_GetTicks64() - (int64_t)_lastTicks * 1000 / 60;   // the look runs at normal speed from here
+}
+
+void SdlFrontend::endPeek(const PeekSave &s) {
+	_polls = s.polls; _lastTicks = s.lastTicks; _turbo = s.turbo; _ignoreInput = s.ignoreInput; _mx = s.mx; _my = s.my;
+	_queue = s.queue;
+	_hb.armed = _hb.held = false;
+	_peeking = false;
+	_peekWanted = 0;
+	_start = (int64_t)SDL_GetTicks64() - (int64_t)_lastTicks * 1000 / 60;   // pace on from now, not from before the look (no burst)
+}
+
+void SdlFrontend::servicePeek() {
+	const int k = _peekWanted;
+	_peekWanted = 0;
+	if (!k || _peeking || !_peek || !_ignoreInput) return;
+	auto p = _peek;
+	p(k);
+}
+
 void SdlFrontend::setTurbo(bool on) {
 	if (_turbo && !on) _start = (int64_t)SDL_GetTicks64() - (int64_t)_lastTicks * 1000 / 60;   // pacing resumes from where the game clock is now
 	_turbo = on;
@@ -1185,7 +1474,13 @@ void SdlFrontend::setTurbo(bool on) {
 
 bool SdlFrontend::pollEvent(InputEvent &out) {
 	pump();
+	if (_peekWanted && !_peeking) servicePeek();
 	_polls++;
+	if (_peeking) {   // a look during another player's turn: live input, nothing recorded or checked
+		const bool have = !_queue.empty();
+		if (have) { out = _queue.front(); _queue.erase(_queue.begin()); }
+		return have;
+	}
 	if (_pollHook) _pollHook(_polls);
 	if (_source) {
 		out = InputEvent();
@@ -1202,6 +1497,13 @@ bool SdlFrontend::pollEvent(InputEvent &out) {
 }
 
 void SdlFrontend::show() {
+	log::beat();   // a host screen (menu, notice) is up and drawing
+	if (_hostOn && SDL_GetRenderTarget(_ren) == _hostTex) { presentHost(); return; }
+	presentWindow();
+}
+
+void SdlFrontend::presentWindow() {
+	syncWindowSize();
 	if (_frameTap && SDL_GetTicks64() - _lastGrab >= (uint64_t)_frameEvery) {
 		_lastGrab = SDL_GetTicks64();
 		int w = 0, h = 0;
@@ -1226,7 +1528,9 @@ void SdlFrontend::show() {
 		if (lw && lh) SDL_RenderSetLogicalSize(_ren, lw, lh);
 		else { SDL_RenderSetScale(_ren, sx, sy); SDL_RenderSetViewport(_ren, &logical); }
 	}
+	log::step("showing a frame (SDL_RenderPresent, waits for the display)");
 	SDL_RenderPresent(_ren);
+	log::step(nullptr);
 }
 
 static int f10Watch(void *self, SDL_Event *e) {
@@ -1272,7 +1576,7 @@ void SdlFrontend::waitUntil(int ticks) {
 	_lastTicks = ticks;
 	if (_turbo) {
 		pump();
-		if (_tickHook) _tickHook(ticks);
+		if (_tickHook && !_peeking) _tickHook(ticks);
 		return;
 	}
 	// The game clock went back (a new game starts at 0) or jumped far ahead (a restored save): pace from here on.
@@ -1296,17 +1600,17 @@ void SdlFrontend::waitUntil(int ticks) {
 		const int64_t step = std::min<int64_t>(target - now, 16);
 		SDL_Delay((Uint32)step);
 		pump();
-		if (_tickHook) { int64_t t = ((int64_t)SDL_GetTicks64() - _start) * 60 / 1000; if (t > ticks) t = ticks; if (t > 0) _tickHook((int)t); }   // keep the music moving in real time during long waits
+		if (_tickHook && !_peeking) { int64_t t = ((int64_t)SDL_GetTicks64() - _start) * 60 / 1000; if (t > ticks) t = ticks; if (t > 0) _tickHook((int)t); }   // keep the music moving in real time during long waits
 		if (refreshPointer) refreshPointer(target > entered ? std::min(1.0f, (float)((int64_t)SDL_GetTicks64() - entered) / (float)(target - entered)) : 1.0f);
 	}
-	if (_tickHook) _tickHook(ticks);   // the game only ever observes sound state at exactly its own clock
+	if (_tickHook && !_peeking) _tickHook(ticks);   // the game only ever observes sound state at exactly its own clock
 }
 
 int SdlFrontend::form(const std::string &title, std::vector<FormField> &fields, const std::vector<std::string> &buttons, const std::string &message, int startFocus) {
 	const int W = 640, H = 480;
 	int prevW = 0, prevH = 0;
-	SDL_RenderGetLogicalSize(_ren, &prevW, &prevH);
-	SDL_RenderSetLogicalSize(_ren, W, H);
+	currentLogical(prevW, prevH);
+	hostLogical(W, H);
 	SystemCursor cursorShown;
 	SDL_StartTextInput();
 	const int nf = (int)fields.size(), nb = (int)buttons.size(), n = nf + nb;
@@ -1342,7 +1646,7 @@ int SdlFrontend::form(const std::string &title, std::vector<FormField> &fields, 
 			if (ev.type == SDL_KEYDOWN) {
 				SDL_Keycode k = ev.key.keysym.sym;
 				bool shift = (ev.key.keysym.mod & KMOD_SHIFT) != 0;
-				if (k == SDLK_F11) { toggleFullscreen(); SDL_RenderSetLogicalSize(_ren, W, H); }
+				if (k == SDLK_F11) { toggleFullscreen(); hostLogical(W, H); }
 				else if (k == SDLK_ESCAPE) result = -1;
 				else if ((k == SDLK_TAB && !shift) || k == SDLK_DOWN) focus = (focus + 1) % n;
 				else if ((k == SDLK_TAB && shift) || k == SDLK_UP) focus = (focus + n - 1) % n;

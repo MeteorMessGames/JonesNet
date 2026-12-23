@@ -97,6 +97,111 @@ static void setAssets(AssetPolicy &p, int v) { p.graphics = p.sound = p.speech =
 static int &catRef(AssetPolicy &p, int i) { return i == 0 ? p.logic : i == 1 ? p.graphics : i == 2 ? p.sound : p.speech; }
 
 // Cycles to the next working output of the given kind.
+// Online: the game's goal meter (viewGoals) is the dialog up now.
+static bool onGoalMeter(Vm &vm) {
+	if (vm.global(502).isZero()) return false;
+	Obj *o = vm.objectAt(vm.global(502));
+	return o && o->props.size() > 3 && vm.readString(o->props[3]) == "viewGoals";
+}
+
+// DETAILS, beside the goal meter's DONE (view 250 loop 0 at 212,152), made of the game's own button art: its edges
+// and colours, and letters taken from the other buttons' words. Held: the outline white, as the game's buttons
+// show while pressed (HiliteControl swaps the port's black and white).
+struct DetailsButton {
+	static constexpr int kW = 44, kH = 9, kX = 212 - 4 - kW, kY = 152;
+	bool built = false, failed = false;
+	std::vector<int> px;
+	bool build(Graphics &g) {
+		if (failed) return false;
+		failed = true;
+		std::map<char, std::vector<std::vector<bool>>> glyph;
+		int blk = -1, hi = -1, fill = -1, lo = -1, txt = -1;
+		const struct { int loop; const char *word; } src[] = {{0, "DONE"}, {7, "SELECT"}, {3, "RELAX"}, {12, "RETIRE"}, {5, "SELL"}};
+		for (auto &s : src) {
+			std::vector<int> c; int w, h;
+			if (!g.celPixels(250, s.loop, 0, c, w, h) || h < 9 || w < 12) return false;
+			auto at = [&](int x, int y) { return c[(size_t)y * w + x]; };
+			if (s.loop == 0) {
+				blk = at(0, 0); hi = at(1, 1); fill = at(2, 2); lo = at(3, 7);
+				std::map<int, int> n;
+				for (int y = 2; y <= 6; y++) for (int x = 2; x < w - 2; x++) { int v = at(x, y); if (v != fill && v != hi && v != lo && v >= 0) n[v]++; }
+				for (auto &e : n) if (txt < 0 || e.second > n[txt]) txt = e.first;
+				if (txt < 0) return false;
+			}
+			std::vector<std::pair<int, int>> segs;
+			for (int x = 0; x < w; x++) {
+				bool on = false;
+				for (int y = 2; y <= 6; y++) on |= at(x, y) == txt;
+				if (!on) continue;
+				if (!segs.empty() && segs.back().second == x - 1) segs.back().second = x; else segs.push_back({x, x});
+			}
+			if (segs.size() != strlen(s.word)) return false;
+			for (size_t i = 0; i < segs.size(); i++) {
+				if (glyph.count(s.word[i])) continue;
+				auto &gl = glyph[s.word[i]];
+				for (int y = 2; y <= 6; y++) { gl.emplace_back(); for (int x = segs[i].first; x <= segs[i].second; x++) gl.back().push_back(at(x, y) == txt); }
+			}
+		}
+		const std::string word = "DETAILS";
+		int tw = -1;
+		for (char ch : word) { if (!glyph.count(ch)) return false; tw += (int)glyph[ch][0].size() + 1; }
+		if (tw + 8 != kW) return false;
+		px.assign((size_t)kW * kH, fill);
+		auto put = [&](int x, int y, int v) { px[(size_t)y * kW + x] = v; };
+		for (int x = 0; x < kW; x++) { put(x, 0, blk); put(x, kH - 1, blk); }
+		for (int y = 0; y < kH; y++) { put(0, y, blk); put(kW - 1, y, blk); }
+		for (int x = 1; x < kW - 1; x++) put(x, 1, hi);
+		for (int y = 1; y < 8; y++) put(1, y, hi);
+		for (int x = 2; x < kW - 1; x++) put(x, 7, lo);
+		for (int y = 2; y < 7; y++) put(kW - 2, y, lo);
+		int x0 = 4;
+		for (char ch : word) {
+			auto &gl = glyph[ch];
+			for (int y = 0; y < 5; y++) for (size_t x = 0; x < gl[y].size(); x++) if (gl[y][x]) put(x0 + (int)x, 2 + y, txt);
+			x0 += (int)gl[0].size() + 1;
+		}
+		outline = blk;
+		built = true; failed = false;
+		return true;
+	}
+	int outline = 0;
+	void draw(uint8_t *frame, bool held) const {
+		for (int y = 0; y < kH; y++) for (int x = 0; x < kW; x++) {
+			int v = px[(size_t)y * kW + x];
+			if (v < 0) continue;
+			if (held && v == outline) v = 255;
+			frame[(size_t)(kY + y) * 320 + kX + x] = (uint8_t)v;
+		}
+	}
+};
+
+// The game's button click (sound 23) for clicks the game never sees (DETAILS, buttons in a look at the game during
+// another player's turn): rendered once, on the music output in use, by a sound system of its own.
+static void clickSound(SoundSystem &snd) {
+	static std::string done;
+	if (done == snd.musicKey() || snd.musicKey().empty()) return;
+	done = snd.musicKey();
+	const std::string key = snd.musicKey(), sf = snd.soundfontInUse();
+	const ResourceManager *rm = &snd.resources();
+	std::thread([&snd, key, sf, rm]() {
+		try {
+			SoundSystem s(*rm);
+			if (!sf.empty()) s.setSoundfont(sf);
+			s.selectMusic(key);
+			int h = s.init(23, true);
+			if (!h) return;
+			s.play(h, 1, 127);
+			std::vector<int16_t> pcm((size_t)44100 / 2 * 2);
+			for (size_t i = 0; i < pcm.size() / 2; i += 1024) s.render(&pcm[i * 2], (int)std::min<size_t>(1024, pcm.size() / 2 - i));
+			size_t end = pcm.size();
+			while (end > 2 && std::abs(pcm[end - 1]) < 8 && std::abs(pcm[end - 2]) < 8) end -= 2;
+			pcm.resize(end);
+			LOGI("button click ready (%zu ms on %s)", pcm.size() / 2 * 1000 / 44100, key.c_str());
+			snd.setClick(std::move(pcm));
+		} catch (...) {}
+	}).detach();
+}
+
 static std::string nextDevice(SoundSystem &snd, DeviceKind kind, const std::string &cur, int dir) {
 	const auto &dv = snd.devices();
 	int n = (int)dv.size(), at = 0;
@@ -112,7 +217,7 @@ static std::string nextDevice(SoundSystem &snd, DeviceKind kind, const std::stri
 static std::string deviceName(SoundSystem &snd, const std::string &key) {
 	static const std::map<std::string, std::string> shortName = {
 		{"sb", "AdLib / Sound Blaster"}, {"mt32", "Roland MT-32"}, {"gm", "General MIDI"}, {"cms", "Game Blaster (CMS)"},
-		{"tandy", "Tandy / IBM PS/1"}, {"speaker", "PC speaker"}, {"dac-sb", "Sound Blaster DAC"},
+		{"tandy", "Tandy 3-voice"}, {"ps1", "IBM PS/1"}, {"speaker", "PC speaker"}, {"dac-sb", "Sound Blaster DAC"},
 		{"dac-tandy", "Tandy / PS/1 DAC"}, {"dac-disney", "Disney Sound Source"}, {"cdaudio", "CD audio tracks"}};
 	auto it = shortName.find(key);
 	if (it != shortName.end()) return it->second;
@@ -147,7 +252,8 @@ static std::string chooseSave(SdlFrontend &fe, const std::vector<SaveInfo> &save
 	return chosen;
 }
 
-// Reports when the game stops showing frames for a few seconds (a hang), with what it was last doing.
+// Reports when the game stops showing frames and stops handling the window for a few seconds (a real hang: the window
+// would not answer), with what it was last doing. A picture that just stays still is not reported.
 static int watchdog(void *) {
 	unsigned long long last = log::beats();
 	int quiet = 0;
@@ -155,8 +261,8 @@ static int watchdog(void *) {
 	for (;;) {
 		SDL_Delay(1000);
 		unsigned long long now = log::beats();
-		if (now != last) { if (reported) LOGI("frames are being shown again"); last = now; quiet = 0; reported = false; continue; }
-		if (++quiet >= 5 && !reported) { reported = true; LOGW("no frame shown for %d s; context: %s", quiet, log::context().c_str()); }
+		if (now != last) { if (reported) LOGI("responding again"); last = now; quiet = 0; reported = false; continue; }
+		if (++quiet >= 5 && !reported) { reported = true; LOGW("not responding for %d s; context: %s; now in: %s", quiet, log::context().c_str(), log::stepNow().c_str()); }
 	}
 	return 0;
 }
@@ -329,7 +435,7 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "assets: logic=%s graphics=%s sound=%s speech=%s | music: %s | soundfont: %s\n",
 		        cfg.policy.logic ? "CD" : "floppy", cfg.policy.graphics ? "CD" : "floppy", cfg.policy.sound ? "CD" : "floppy",
 		        cfg.policy.speech ? "CD" : "floppy", used.c_str(), snd.soundfontInUse().c_str());
-		fe.setTitle(std::string("Jones in the Fast Lane - ") + (cfg.policy.logic ? (cfg.policy.graphics + cfg.policy.sound + cfg.policy.speech == 3 ? "CD" : cfg.policy.graphics + cfg.policy.sound + cfg.policy.speech == 0 ? "CD game, floppy assets" : "CD game, mixed assets") : "floppy") + " | F5 swap assets, Esc settings, F9 filter, F11 fullscreen"
+		fe.setTitle(std::string("Jones in the Fast Lane - ") + (cfg.policy.logic ? (cfg.policy.graphics + cfg.policy.sound + cfg.policy.speech == 3 ? "CD" : cfg.policy.graphics + cfg.policy.sound + cfg.policy.speech == 0 ? "CD game, floppy assets" : "CD game, mixed assets") : "floppy") + " | Esc settings, F11 fullscreen"
 #ifdef JONES_TEST_BUILD
 		            " | F10 record anything [TEST BUILD]"
 #endif
@@ -559,6 +665,10 @@ int main(int argc, char **argv) {
 
 		// Everything game-related is rebuilt when a saved game is restored (the VM cannot resume a half-run call chain).
 		std::unique_ptr<Vm> vm;
+		fe.setWheelScrolls([&]() {   // the Statistics screen (inventories) is the game's scrolling list
+			Obj *o = !vm || vm->global(502).isZero() ? nullptr : vm->objectAt(vm->global(502));
+			return o && o->props.size() > 3 && vm->readString(o->props[3]) == "inventories";
+		});
 		fe.setCtlStatus([&]() {   // test control channel: the game's state in one line (globals only: no calls into the game)
 			std::string st = "game=" + std::string(vm ? "1" : "0");
 			if (vm) {
@@ -567,6 +677,7 @@ int main(int argc, char **argv) {
 				st += " week=" + std::to_string(vm->global(372).s()) + " dialog=" + dialog + " setupseat=" + std::to_string(vm->global(507).s()) +
 				      " player=" + (vm->global(302).isZero() ? std::string("none") : std::to_string(vm->global(302).seg) + ":" + std::to_string(vm->global(302).off));
 			}
+			st += snd.speechActive() ? " talking=1" : " talking=0";   // a spoken line is playing (bots wait for it)
 			if (turnPlay) st += " " + turnPlay->ctlStatus();
 			else if (vm && getenv("JONES_STATUS_PLAYER")) st += playerStatus(vm.get());   // offline: the active player too (debugging)
 			if (vm && getenv("JONES_STATUS_PLAYER")) {   // debugging: kernel functions the game called that do not exist here (each a no-op)
@@ -603,7 +714,8 @@ int main(int argc, char **argv) {
 			recorder.interrupt();   // a rebuilt game (restore, restart) can't continue a recording
 #endif
 			if (turnPlay) { turnPlay->detach(); turnPlay.reset(); }
-			chat.reset(); fe.chatKeys(false);
+			fe.setPeek(nullptr); fe.setHostButton(0, 0, 0, 0, nullptr, nullptr, nullptr);
+			fe.setChatSend(nullptr); chat.reset(); fe.chatKeys(false);
 			fe.setPollHook(nullptr); fe.setInputSource(nullptr); fe.setTurbo(false);
 			snd.reset();   // a fresh game starts with no sounds and its clock at zero
 			snd.silentLines = true;
@@ -627,6 +739,7 @@ int main(int argc, char **argv) {
 			gfx->notice = [&](const std::string &m) { showNotice(fe, "HOUSE RULE", m); };
 			gfx->caption = [&]() {   // the CD's spoken lines as text (Settings > Sound > Captions), in the game's bubble
 				// With floppy speech data the lines are silent: their text is always shown, as the floppy printed it.
+				if (fe.peeking()) return Graphics::CaptionInfo();   // a look at the game during another player's turn: their lines are not on it
 				return cfg.captions || !cfg.policy.speech ? captionNow(captions, snd, *vm, cfg.captionWords != 0) : Graphics::CaptionInfo();
 			};
 			saves->chooser = [&](const std::vector<SaveInfo> &l) { return chooseSave(fe, l); };
@@ -678,26 +791,105 @@ int main(int argc, char **argv) {
 						auto shownToast = std::make_shared<std::string>();
 						auto forceRedraw = std::make_shared<bool>(false);
 						hk.redraw = [forceRedraw]() { *forceRedraw = true; };
-						// The line along the bottom of the picture: who the game is held for, else a new chat message.
+						fe.setChatSend([&](const std::string &t) { if (chat) chat->send(t); });   // Enter opens the chat box over the game
+						// The line along the bottom of the picture: who the game is held for, else a chat message that just came
+						// (our own too), else a message that could not be sent.
 						auto noticeLine = [&]() -> std::string {
 							if (turnPlay) { std::string n = turnPlay->noticeLine(); if (!n.empty()) return n; }
 							std::string t = chat ? chat->toast() : std::string();
-							if (t.empty()) return t;
-							if (t.size() > 40) t = t.substr(0, 39) + "~";
-							return t + "  [F2]";
+							if (t.empty() && chat) t = chat->sendError();
+							return t;
+						};
+						// What the picture shows on top of the game: changes here make a still screen draw again.
+						auto overlayKey = [&, noticeLine]() -> std::string {
+							const SdlFrontend::ChatBox &cb = fe.chatBox();
+							if (!cb.open) return noticeLine();
+							return "chat|" + cb.text + "|" + std::to_string(cb.scroll) + "|" + std::to_string(chat ? chat->count() : 0) + "|" +
+							       std::to_string((ChatLog::nowMs() / 500) % 2);
 						};
 						hk.present = [&]() { gfx->present(); };
-						gfx->needsRedraw = [&, shownToast, forceRedraw, noticeLine]() {   // a still screen would never get the notice drawn (or taken away again)
+						gfx->needsRedraw = [&, shownToast, forceRedraw, overlayKey]() {   // a still screen would never get the notice drawn (or taken away again)
 							if (*forceRedraw) { *forceRedraw = false; return true; }
-							std::string t = noticeLine();
+							std::string t = overlayKey();
 							if (t == *shownToast) return false;
 							*shownToast = t; return true;
 						};
-						gfx->toast = [&, noticeLine](uint8_t *f) {   // a new message from another player, along the bottom of the picture for a few seconds
+						gfx->toast = [&, noticeLine](uint8_t *f) {   // the open chat box, else the notice line: drawn as the game's own panels
+							const Font *fn = gfx->font(0);
+							const int lh = (fn ? fn->height : 8) + 1;
+							// The goal panel's colours (black outline, light rim, blue body; light blue title plate with dark
+							// blue lettering), matched to whatever palette the game has loaded now.
+							auto nearest = [&](int r, int g, int b) {
+								int best = 1 << 30; uint8_t c = 0;
+								for (int i = 0; i < 256; i++) {
+									int dr = gfx->pal.r[i] - r, dg = gfx->pal.g[i] - g, db = gfx->pal.b[i] - b, d = dr * dr + dg * dg + db * db;
+									if (d < best) { best = d; c = (uint8_t)i; }
+								}
+								return c;
+							};
+							const uint8_t ink = nearest(0, 0, 0), body = nearest(112, 136, 224), rim = nearest(152, 184, 224),
+							              plate = nearest(192, 216, 248), plateInk = nearest(64, 88, 144), nameInk = nearest(255, 255, 255);
+							auto box = [&](int l, int t, int r, int b, uint8_t c) {   // filled, right/bottom exclusive
+								for (int y = std::max(0, t); y < std::min(200, b); y++) for (int x = std::max(0, l); x < std::min(320, r); x++) f[(size_t)y * 320 + x] = c;
+							};
+							auto panel = [&](int l, int t, int r, int b) {   // black outline, a light rim along the top and left, blue body
+								box(l, t, r, b, ink);
+								box(l + 1, t + 1, r - 1, b - 1, body);
+								box(l + 1, t + 1, r - 1, t + 2, rim);
+								box(l + 1, t + 1, l + 2, b - 1, rim);
+							};
+							auto arrow = [&](int cx, int y, bool up) {   // a small solid triangle, 4 rows
+								for (int i = 0; i < 4; i++) { int row = up ? y + i : y + 3 - i; box(cx - i, row, cx + i + 1, row + 1, ink); }
+							};
+							const int L = 2, R = 318, textL = L + 6, textW = R - 6 - 10 - textL;
+							const SdlFrontend::ChatBox &cb = fe.chatBox();
+							if (cb.open) {
+								const int rows = 6;
+								std::vector<std::string> lines;
+								std::vector<size_t> nameLen;   // the speaker's name and colon at the start of a message's first line
+								if (chat) for (const ChatLog::Line &c : chat->all()) {
+									bool firstLine = true;
+									for (const std::string &l : gfx->wrapText(c.name + ": " + c.text, textW, 0)) {
+										lines.push_back(l);
+										nameLen.push_back(firstLine ? std::min(l.size(), c.name.size() + 1) : 0);
+										firstLine = false;
+									}
+								}
+								const int maxScroll = std::max(0, (int)lines.size() - rows);
+								fe.clampChatScroll(maxScroll);
+								const int scroll = fe.chatBox().scroll;
+								// From the bottom up: the typing field, the conversation, the title plate.
+								const int B = 198, fieldH = lh + 4, bodyH = rows * lh + 6, plateH = lh + 5;
+								const int fieldT = B - 5 - fieldH, bodyT = B - 3 - fieldH - 3 - bodyH + 3, plateT = bodyT - plateH + 1;
+								box(L, plateT, R, B, ink);                                  // one outline round it all
+								box(L + 1, plateT + 1, R - 1, plateT + plateH - 1, plate);  // title plate
+								const std::string title = "Chat";
+								gfx->drawTextInto(f, title, (320 - gfx->textWidth(title, 0)) / 2, plateT + 3, plateInk, 0);
+								panel(L, plateT + plateH - 1, R, B);
+								if (lines.empty()) gfx->drawTextInto(f, "Nobody has said anything yet.", textL, bodyT + 3, ink, 0);
+								const int first = std::max(0, (int)lines.size() - rows - scroll);
+								for (int i = 0; i < rows && first + i < (int)lines.size(); i++) {
+									const size_t k = (size_t)(first + i);
+									gfx->drawTextInto(f, lines[k], textL, bodyT + 3 + i * lh, ink, 0);
+									if (nameLen[k]) gfx->drawTextInto(f, lines[k].substr(0, nameLen[k]), textL, bodyT + 3 + i * lh, nameInk, 0);   // the name over itself, in white
+								}
+								if (scroll < maxScroll) arrow(R - 9, bodyT + 3, true);
+								if (scroll > 0) arrow(R - 9, bodyT + 3 + rows * lh - 6, false);
+								box(L + 4, fieldT, R - 4, fieldT + fieldH, ink);            // the typing field: a light plate in a black frame
+								box(L + 5, fieldT + 1, R - 5, fieldT + fieldH - 1, plate);
+								std::string typed = cb.text;
+								const std::string cursor = (ChatLog::nowMs() / 500) % 2 ? "" : "_";
+								while (!typed.empty() && gfx->textWidth(typed + "_", 0) > R - 4 - 4 - textL) typed.erase(0, 1);   // the end of a long line stays in view
+								gfx->drawTextInto(f, typed + cursor, textL, fieldT + 2, ink, 0);
+								return;
+							}
 							std::string t = noticeLine();
 							if (t.empty()) return;
-							for (int y = 189; y < 200; y++) for (int x = 0; x < 320; x++) f[(size_t)y * 320 + x] = 0;
-							gfx->drawTextInto(f, t, 3, 190, 255, 0);
+							std::vector<std::string> lines = gfx->wrapText(t, R - 6 - textL, 0);
+							if (lines.size() > 2) { lines.resize(2); lines[1] += "~"; }
+							const int B = 198, T = B - (int)lines.size() * lh - 5;
+							panel(L, T, R, B);
+							for (size_t i = 0; i < lines.size(); i++) gfx->drawTextInto(f, lines[i], textL, T + 3 + (int)i * lh, ink, 0);
 						};
 						hk.notice = [&](const std::string &m) { showNotice(fe, "ONLINE", m); };
 						hk.watchAll = online.watchAll; online.watchAll = false;
@@ -713,10 +905,60 @@ int main(int argc, char **argv) {
 						gfx->soundHold = [&](bool on) { snd.hostPause(on); };
 						gfx->barAction = [&](int code) {   // the game's menu bar, online: only host screens, never anything the input log would have to hold
 							if (code == 257) showNotice(fe, "ABOUT", "Jones in the Fast Lane\nan SCI interpreter port with online play");
-							else if (code == 258) showNotice(fe, "HELP", "Enter: write a chat message\nF2: chat log   F1: goals and stats   Tab: skip the move being watched\nMiddle mouse: goals and stats\nEsc: settings   top edge: this menu bar");
+							else if (code == 258) showNotice(fe, "HELP", "Enter: chat (Enter sends, Esc closes, wheel scrolls back)\nF2: chat log   F1: goals and stats   Tab: skip the move being watched\nMiddle mouse or F6: goal meter (DETAILS: everyone's goals and stats)   right mouse or F4: statistics\nEsc: settings   top edge: this menu bar");
 							else if (code == 773) fe.hotkey(6);
 							else if (code == 1025 || code == 1026) { if (turnPlay) turnPlay->showStats(); }
 						};
+						// The game's own goal meter gets a DETAILS button beside its DONE: everyone's goals and stats (F1's screens).
+						// It is drawn by the host in the game's button art (view 250) and acts as the game's buttons do.
+						auto details = std::make_shared<DetailsButton>();
+						gfx->hostButtons = [&, details](uint8_t *frame) {
+							if (!vm || !turnPlay || !onGoalMeter(*vm)) return;
+							if (!details->built && !details->build(*gfx)) return;
+							details->draw(frame, fe.hostButtonHeld());
+						};
+						fe.setHostButton(DetailsButton::kX, DetailsButton::kY, DetailsButton::kW, DetailsButton::kH,
+							[&]() { return vm && turnPlay && onGoalMeter(*vm); },
+							[&]() { snd.playClick(); fe.hotkey(1); },
+							[&]() { if (gfx) gfx->dirty = true; });
+						clickSound(snd);
+						// Middle / right button during another player's turn: the game's own goal meter / statistics, as they are
+						// in the game being watched, for a look that leaves no trace. The game, its screen and its clock are put
+						// back exactly as they were, and nothing is recorded or sent.
+						fe.setPeek([&](int k) {
+							if (!vm || !turnPlay || vm->global(302).isZero()) return;
+							LOGI("online: a look at the %s during another player's turn", k == 1 ? "goal meter" : "statistics");
+							const std::vector<uint8_t> state = vm->saveState();
+							const size_t scripts = vm->scriptCount();
+							const Graphics::Snap screen = gfx->snap();
+							SdlFrontend::PeekSave ps;
+							fe.beginPeek(ps);
+							snd.frozen = true;
+							snd.hostPause(true);   // the other player's music and speech wait, as under the host's own screens (the click still sounds)
+							auto undo = [&]() {
+								snd.hostPause(false);
+								snd.frozen = false;
+								vm->truncateScripts(scripts);
+								std::string err;
+								if (!vm->loadState(state, &err)) LOGE("online: could not put the game back after a look: %s", err.c_str());
+								gfx->restore(screen);
+								fe.endPeek(ps);
+								gfx->present();
+							};
+							const long polls0 = fe.polls();
+							try {
+								ScriptRT *menu = vm->gameLoadScript(997);
+								if (menu->locals.size() > 1) menu->locals[1] = vm->global(38);   // Menu's handleEvent keeps the bubble window here first
+								vm->callExport(997, k == 1 ? 2 : 1);
+							} catch (const VmError &e) {
+								LOGE("online: the look failed: %s", e.what());
+							} catch (...) { undo(); throw; }
+							const bool shown = fe.polls() - polls0 > 5;   // the screen waited for the player (not refused at this moment)
+							undo();
+							// The game allows its screens only when its menu would (not under a clerk's line or the turn's banner):
+							// rather than nothing, everyone's goals and stats.
+							if (!shown) { LOGI("online: the game has its screens closed now: goals and stats instead"); fe.hotkey(1); }
+						});
 						vm->send(vm->gameObject(), "play");
 					}
 					else if (restoreFile.empty()) { vm->send(vm->gameObject(), "play"); }
@@ -751,6 +993,10 @@ int main(int argc, char **argv) {
 					onlineGid = p.gid;
 					restoreFile.clear();
 					run = true;
+				} catch (const OnlineRejoin &) {
+					LOGI("online game %d: loading it again", onlineGid);
+					restoreFile.clear();
+					run = true;   // onlineGid kept
 				} catch (const OnlineLeave &) {
 					LOGI("left the online game");
 					if (cfg.liveGame && cfg.liveGame == onlineGid) {   // a finished live game is not offered again
@@ -773,10 +1019,12 @@ int main(int argc, char **argv) {
 			return 1;
 		}
 		if (turnPlay) { turnPlay->detach(); turnPlay.reset(); }
+		fe.setChatSend(nullptr);
 		chat.reset();
 		fe.captureF1(false);
 		fe.setHotkeyHandler(nullptr);
 		fe.setCtlStatus(nullptr);
+		fe.setWheelScrolls(nullptr);
 		fe.setTickHook(nullptr);
 #ifdef JONES_TEST_BUILD
 		recorder.interrupt();

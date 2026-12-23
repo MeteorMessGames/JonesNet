@@ -1,4 +1,5 @@
 #include "netclient.h"
+#include "log.h"
 #include "http.h"
 #include <cstdlib>
 
@@ -19,7 +20,9 @@ NetReply NetClient::call(const std::string &method, const std::string &path, con
 		auto it = _play.find(atoi(path.c_str() + 7));
 		if (it != _play.end()) rq.headers.push_back({"X-Play-Token", it->second});
 	}
+	log::step((method + " " + path).c_str());
 	HttpResponse rs = httpRequest(rq);
+	log::step(nullptr);
 	NetReply r;
 	r.status = rs.status;
 	if (rs.status == 0) { r.message = rs.error.empty() ? "cannot reach the server" : rs.error; return r; }
@@ -100,8 +103,9 @@ NetReply NetClient::live(int gid, int baseSeq, int n, long upto, const std::stri
 	return call("POST", "/games/" + std::to_string(gid) + "/live", "{\"base_seq\":" + std::to_string(baseSeq) + ",\"n\":" + std::to_string(n) + ",\"upto\":" + std::to_string(upto) + ",\"log\":" + Json::quote(logB64) + "}", 6000);
 }
 
-NetReply NetClient::events(int gid, int since, int waitSeconds) {
-	return call("GET", "/games/" + std::to_string(gid) + "/events?since=" + std::to_string(since) + "&wait=" + std::to_string(waitSeconds), "", 8000 + waitSeconds * 1000);
+NetReply NetClient::events(int gid, int since, int waitSeconds, const std::string &kinds) {
+	return call("GET", "/games/" + std::to_string(gid) + "/events?since=" + std::to_string(since) + "&wait=" + std::to_string(waitSeconds)
+	                   + (kinds.empty() ? "" : "&kinds=" + kinds), "", 8000 + waitSeconds * 1000);
 }
 NetReply NetClient::matchEnter(int players, const std::string &mode) { return call("POST", "/matchmaking/enter", "{\"want_players\":" + std::to_string(players) + ",\"mode\":" + Json::quote(mode) + ",\"replay_rev\":" + std::to_string(JONES_REPLAY_REV) + "}"); }
 static std::string nameBody(const std::string &n) { return "{\"name\":" + Json::quote(n) + "}"; }

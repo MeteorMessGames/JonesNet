@@ -30,15 +30,17 @@ HttpResponse httpRequest(const HttpRequest &r) {
 	uc.lpszHostName = host; uc.dwHostNameLength = 256;
 	uc.lpszUrlPath = path; uc.dwUrlPathLength = 2048;
 	if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) { out.error = "bad URL"; return out; }
-	Handle session(WinHttpOpen(L"JonesNet/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+	// One session for the whole game: WinHTTP keeps its connections open and reuses them. A new session per request
+	// meant a new TCP + TLS handshake every time, which over Wi-Fi sometimes took 2 s and held up the live moves.
+	static HINTERNET session = WinHttpOpen(L"JonesNet/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 	if (!session) { out.error = "WinHTTP unavailable"; return out; }
-	WinHttpSetTimeouts(session, r.timeoutMs, r.timeoutMs, r.timeoutMs, r.timeoutMs);
 	Handle conn(WinHttpConnect(session, std::wstring(host, uc.dwHostNameLength).c_str(), uc.nPort, 0));
 	if (!conn) { out.error = "cannot connect"; return out; }
 	bool secure = uc.nScheme == INTERNET_SCHEME_HTTPS;
 	Handle req(WinHttpOpenRequest(conn, wide(r.method).c_str(), std::wstring(path, uc.dwUrlPathLength).c_str(), nullptr, WINHTTP_NO_REFERER,
 	                              WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0));
 	if (!req) { out.error = "cannot open request"; return out; }
+	WinHttpSetTimeouts(req, r.timeoutMs, r.timeoutMs, r.timeoutMs, r.timeoutMs);   // per request (a long-poll waits longer)
 	std::string hdr;
 	for (auto &h : r.headers) hdr += h.first + ": " + h.second + "\r\n";
 	std::wstring whdr = wide(hdr);
@@ -66,15 +68,110 @@ HttpResponse httpRequest(const HttpRequest &r) {
 } // namespace jones
 
 #else
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <dlfcn.h>
+#include <mutex>
+
 namespace jones {
+
+// libcurl, loaded at run time so the game needs nothing extra to start: each thread keeps one handle, and with it one
+// open connection to the server. Running the curl program meant a new TCP + TLS handshake for every request; over
+// Wi-Fi that sometimes took 2 s, and the live moves queued up behind it. Without libcurl, the curl program is used.
+namespace {
+struct Curl {
+	void *(*init)() = nullptr;
+	int (*setopt)(void *, int, ...) = nullptr;
+	int (*perform)(void *) = nullptr;
+	int (*getinfo)(void *, int, ...) = nullptr;
+	void (*reset)(void *) = nullptr;
+	const char *(*strerror)(int) = nullptr;
+	void *(*slistAppend)(void *, const char *) = nullptr;
+	void (*slistFree)(void *) = nullptr;
+	bool ok = false;
+};
+enum { kWriteData = 10001, kUrl = 10002, kWriteFn = 20011, kPostFields = 10015, kHeaders = 10023, kCustom = 10036,
+       kPost = 47, kPostSize = 60, kHttpGet = 80, kNoSignal = 99, kTimeoutMs = 155, kConnectMs = 156, kKeepAlive = 213,
+       kResponseCode = 0x200002 };
+
+const Curl &curl() {
+	static Curl c;
+	static std::once_flag once;
+	std::call_once(once, [] {
+		if (getenv("JONES_HTTP_PROGRAM")) return;   // force the curl program (testing)
+		void *h = nullptr;
+		for (const char *n : {"libcurl.so.4", "libcurl-gnutls.so.4", "libcurl-nss.so.4", "libcurl.so"})
+			if ((h = dlopen(n, RTLD_NOW | RTLD_LOCAL))) break;
+		if (!h) return;
+		auto sym = [&](const char *n) { return dlsym(h, n); };
+		int (*globalInit)(long) = (int (*)(long))sym("curl_global_init");
+		c.init = (void *(*)())sym("curl_easy_init");
+		c.setopt = (int (*)(void *, int, ...))sym("curl_easy_setopt");
+		c.perform = (int (*)(void *))sym("curl_easy_perform");
+		c.getinfo = (int (*)(void *, int, ...))sym("curl_easy_getinfo");
+		c.reset = (void (*)(void *))sym("curl_easy_reset");
+		c.strerror = (const char *(*)(int))sym("curl_easy_strerror");
+		c.slistAppend = (void *(*)(void *, const char *))sym("curl_slist_append");
+		c.slistFree = (void (*)(void *))sym("curl_slist_free_all");
+		c.ok = globalInit && c.init && c.setopt && c.perform && c.getinfo && c.reset && c.strerror && c.slistAppend && c.slistFree
+		       && globalInit(3) == 0;
+	});
+	return c;
+}
+
+size_t collect(char *p, size_t size, size_t n, void *ud) {
+	std::string *s = (std::string *)ud;
+	if (s->size() > (4u << 20)) return 0;
+	s->append(p, size * n);
+	return size * n;
+}
+
+bool viaLibcurl(const HttpRequest &r, HttpResponse &out) {
+	const Curl &c = curl();
+	if (!c.ok) return false;
+	thread_local void *h = nullptr;
+	if (!h) h = c.init();
+	if (!h) return false;
+	c.reset(h);   // options back to defaults; the open connection and DNS cache stay
+	void *hdrs = nullptr;
+	for (auto &x : r.headers) hdrs = c.slistAppend(hdrs, (x.first + ": " + x.second).c_str());
+	c.setopt(h, kUrl, r.url.c_str());
+	c.setopt(h, kNoSignal, 1L);
+	c.setopt(h, kKeepAlive, 1L);
+	c.setopt(h, kTimeoutMs, (long)r.timeoutMs);
+	c.setopt(h, kConnectMs, (long)std::min(r.timeoutMs, 8000));
+	if (hdrs) c.setopt(h, kHeaders, hdrs);
+	if (r.method == "GET") c.setopt(h, kHttpGet, 1L);
+	else {
+		c.setopt(h, kPost, 1L);
+		c.setopt(h, kPostFields, r.body.c_str());
+		c.setopt(h, kPostSize, (long)r.body.size());
+		if (r.method != "POST") c.setopt(h, kCustom, r.method.c_str());
+	}
+	c.setopt(h, kWriteFn, &collect);
+	c.setopt(h, kWriteData, &out.body);
+	int rc = c.perform(h);
+	if (hdrs) c.slistFree(hdrs);
+	if (rc != 0) {
+		out.status = 0; out.body.clear();
+		out.error = std::string("cannot reach the server (") + c.strerror(rc) + ")";
+		return true;
+	}
+	long code = 0;
+	c.getinfo(h, kResponseCode, &code);
+	out.status = (int)code;
+	if (out.status == 0) out.error = "cannot reach the server";
+	return true;
+}
+} // namespace
 
 HttpResponse httpRequest(const HttpRequest &r) {
 	HttpResponse out;
+	if (viaLibcurl(r, out)) return out;
 	int inPipe[2], outPipe[2];
 	if (pipe(inPipe) || pipe(outPipe)) { out.error = "pipe failed"; return out; }
 	std::vector<std::string> args{"curl", "-sS", "-m", std::to_string((r.timeoutMs + 999) / 1000), "-X", r.method};

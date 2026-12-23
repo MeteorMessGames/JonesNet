@@ -89,6 +89,13 @@ public:
 	Obj *gameClass(uint16_t n);
 	Value acc() const { return _acc; }
 	Value exportOf(uint16_t script, uint16_t entry);
+	// Runs exported procedure `entry` of `script` (as the calle instruction would) from outside the game's code, e.g.
+	// from a kernel call the game is waiting in; the accumulator and rest count are left as they were.
+	Value callExport(uint16_t script, uint16_t entry, const std::vector<Value> &args = {});
+	// Scripts are appended in load order (their segment numbers). A look at the game that must leave no trace
+	// (online: a screen opened during another player's turn) unloads what it loaded: back to `count` scripts.
+	size_t scriptCount() const { return _bySeg.size(); }
+	void truncateScripts(size_t count);
 	std::string describe(Value v);
 	std::string readString(Value v);
 	void writeString(Value v, const std::string &s);

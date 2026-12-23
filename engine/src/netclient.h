@@ -48,7 +48,7 @@ public:
 	NetReply postTurn(int gid, int baseSeq, const std::string &stateJson, const std::string &summaryJson, bool final = false);
 	NetReply live(int gid, int baseSeq, int n, long upto, const std::string &logB64);   // live relay: one chunk of the active player's input
 	NetReply chat(int gid, const std::string &text);
-	NetReply events(int gid, int since, int waitSeconds);                  // {"events":[...], "game":{...}}
+	NetReply events(int gid, int since, int waitSeconds, const std::string &kinds = "");   // {"events":[...], "game":{...}}; kinds: e.g. "chat,turn" (only those)
 	NetReply matchEnter(int players, const std::string &mode = "live");   // wait for `players` others of the same mode ("live" or "async")
 	NetReply friends();                                                   // {"friends":[], "incoming":[], "outgoing":[]} each {name, avatar}
 	NetReply friendAdd(const std::string &name);                          // asks, or accepts if they already asked

@@ -157,6 +157,14 @@ void onlineMenu(SdlFrontend &fe, OnlineSession &s, const std::function<void()> &
 			while (s.chat.size() > 60) s.chat.erase(s.chat.begin());
 			return changed;
 		};
+		// A live game goes straight in for every player when the host starts it (and when its lobby is opened while it
+		// is on): the turns stream to all clients, so everyone plays the same game from the start, in step.
+		auto liveStarted = [&]() {
+			const Json &g = s.game;
+			if (g["mode"].str() != "live" || g["status"].str() != "active" || g["my_seat"].num(-1) < 0) return false;
+			s.watchAll = false; s.playGid = gid;
+			return true;
+		};
 		{   // live games: shake hands first so the server accepts our ready/chat/event calls
 			NetReply g = net.game(gid);
 			if (g.ok) {
@@ -200,10 +208,13 @@ void onlineMenu(SdlFrontend &fe, OnlineSession &s, const std::function<void()> &
 					NetReply x = net.start(gid);
 					status = x.ok ? "Game started" : x.message;
 					poll(0);
-					return false;
+					return liveStarted();   // a live game: straight in
 				});
-				item(r, a, "Invite a friend ...", "", true, [&](int) { invitePage(gid); poll(0); return false; });
+				if (g["private"].boolean())   // an open game: anyone joins from the list, so no invitations
+					item(r, a, "Invite a friend ...", "", true, [&](int) { invitePage(gid); poll(0); return false; });
 				item(r, a, "Leave game", "", true, [&](int) { NetReply x = net.leave(gid); if (x.ok) { s.gid = 0; return true; } status = x.message; return false; });
+			} else if (live && st == "active") {
+				head(r, a, "The game has started ...");   // (the tick takes every player in at once: no choice to make)
 			} else if (st == "active" || st == "done") {
 				if (st == "active") item(r, a, live ? (g["turn_seat"].num(-1) == mySeat ? "Play - it is your turn" : "Play live") : g["turn_seat"].num(-1) == mySeat ? "Play - it is your turn" : "Play / watch", "", mySeat >= 0, [&](int) { s.watchAll = false; s.playGid = gid; return true; });
 				item(r, a, "Watch the game from the start", "", mySeat >= 0, [&](int) { s.watchAll = true; s.playGid = gid; return true; });
@@ -214,9 +225,12 @@ void onlineMenu(SdlFrontend &fe, OnlineSession &s, const std::function<void()> &
 			if (!status.empty()) head(r, a, status);
 			item(r, a, "Back", "", true, [](int) { return true; });
 		}, [&]() -> int {
+			if (liveStarted()) return 2;
 			if (SDL_GetTicks64() - lastPoll < 2000) return 0;
 			lastPoll = SDL_GetTicks64();
-			return poll(0) ? 1 : 0;
+			bool changed = poll(0);
+			if (liveStarted()) return 2;
+			return changed ? 1 : 0;
 		});
 	};
 

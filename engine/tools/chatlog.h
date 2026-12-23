@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
+#include <condition_variable>
 #include <string>
 #include <thread>
 #include <vector>
@@ -19,8 +20,31 @@ public:
 
 	ChatLog(const NetClient &net, int gid, int mySeat) : _net(net), _gid(gid), _my(mySeat) {}   // the thread gets its own copy of the session
 	~ChatLog() { stop(); }
-	void start() { if (_run) return; _run = true; _th = std::thread([this] { loop(); }); }
-	void stop() { _run = false; if (_th.joinable()) _th.join(); }
+	void start() {
+		if (_run) return;
+		_run = true;
+		_sender = std::thread([this, net = _net]() mutable { sendLoop(net); });   // its own copy of the session, made before the poller runs
+		_th = std::thread([this] { loop(); });
+	}
+	void stop() {
+		{ std::lock_guard<std::mutex> l(_qmu); _run = false; }
+		_qcv.notify_all();
+		if (_th.joinable()) _th.join();
+		if (_sender.joinable()) _sender.join();
+	}
+
+	// Send a line without holding up the game (a live game keeps running while it goes): one sender thread takes
+	// them in order. It comes back through the event feed like everyone else's; a refusal is kept for sendError().
+	void send(const std::string &text) {
+		{ std::lock_guard<std::mutex> l(_qmu); _queue.push_back(text); }
+		_qcv.notify_all();
+	}
+	// The last refusal, for a few seconds after it came.
+	std::string sendError() const {
+		std::lock_guard<std::mutex> l(_mu);
+		return !_sendError.empty() && nowMs() - _errorAt < 7000 ? _sendError : std::string();
+	}
+	size_t count() const { std::lock_guard<std::mutex> l(_mu); return _lines.size(); }
 	int gid() const { return _gid; }
 
 	std::vector<Line> all() const { std::lock_guard<std::mutex> l(_mu); return _lines; }
@@ -38,13 +62,13 @@ public:
 		for (const Line &c : _lines) wrap(out, c.name + ": " + c.text, width);
 		return out;
 	}
-	// The newest message from someone else that arrived while we were playing, for a few seconds after it came.
+	// The newest message (anyone's, our own too) that arrived while we were playing, for a few seconds after it came.
 	std::string toast() const {
 		uint64_t now = nowMs();
 		std::lock_guard<std::mutex> l(_mu);
 		for (size_t i = _lines.size(); i-- > 0;) {
 			const Line &c = _lines[i];
-			if (c.fresh && c.seat != _my && now - c.arrived < 7000) return c.name + ": " + c.text;
+			if (c.fresh && now - c.arrived < 7000) return c.name + ": " + c.text;
 			if (c.fresh && now - c.arrived >= 7000) break;
 		}
 		return std::string();
@@ -67,11 +91,26 @@ public:
 	}
 
 private:
+	void sendLoop(NetClient &net) {
+		for (;;) {
+			std::string text;
+			{
+				std::unique_lock<std::mutex> l(_qmu);
+				_qcv.wait(l, [this] { return !_run || !_queue.empty(); });
+				if (!_run) return;
+				text = _queue.front(); _queue.erase(_queue.begin());
+			}
+			NetReply r = net.chat(_gid, text);
+			if (!r.ok) { std::lock_guard<std::mutex> l(_mu); _sendError = "Not sent: " + r.message; _errorAt = nowMs(); }
+		}
+	}
 	void loop() {
 		int since = 0, seq = 0;
 		bool history = true;   // the first answer is everything said before this session: not news
 		while (_run) {
-			NetReply r = _net.events(_gid, since, 4);
+			// Chat and finished turns only: woken by every chunk of live moves, this poll alone sent ~3 requests a second,
+			// and two games behind one home connection ran into the server's per-address limit (their moves were refused).
+			NetReply r = _net.events(_gid, since, 4, "chat,turn,skip,done");
 			if (!r.ok) { for (int i = 0; i < 20 && _run; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
 			const Json &evs = r.json["events"];
 			uint64_t now = nowMs();
@@ -98,6 +137,12 @@ private:
 	std::vector<Line> _lines;
 	std::atomic<bool> _run{false};
 	std::thread _th;
+	std::thread _sender;
+	std::mutex _qmu;
+	std::condition_variable _qcv;
+	std::vector<std::string> _queue;
+	std::string _sendError;
+	uint64_t _errorAt = 0;
 };
 
 } // namespace jones

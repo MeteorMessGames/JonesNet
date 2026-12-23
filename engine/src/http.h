@@ -1,4 +1,5 @@
-// Blocking HTTPS client. Windows uses WinHTTP (built in); other systems run the `curl` program.
+// Blocking HTTPS client that keeps its connections open. Windows uses WinHTTP (built in); other systems use libcurl,
+// loaded at run time, or the `curl` program if there is no libcurl.
 #pragma once
 #include <string>
 #include <utility>

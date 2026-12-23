@@ -242,6 +242,7 @@ void Graphics::renderEased(float t) {
 		if (d.cel < 0 || d.cel >= (int)L.cels.size()) continue;
 		blitCel(L.cels[d.cel], left, top, d.pri, d.mirror, false, d.view);
 	}
+	for (const auto &tp : textOverlay) if (tp.first < screen.size()) screen[tp.first] = tp.second;   // Displayed text over the objects
 	keepFrames = true;
 	present();
 	keepFrames = false;
@@ -442,9 +443,10 @@ const uint8_t *Graphics::composeFrame() {
 	bool showCursor = cursorVisible && !_cursor.empty();
 	const CaptionInfo cap = caption ? caption() : CaptionInfo();
 	captionShown = cap.key();
-	if (!showCursor && !overlay && !toast && captionShown.empty()) return screen.data();
+	if (!showCursor && !overlay && !toast && !hostButtons && captionShown.empty()) return screen.data();
 	_withCursor = screen;
 	if (overlay) overlay(_withCursor.data());
+	if (hostButtons) hostButtons(_withCursor.data());
 	if (!cap.text.empty()) drawBubble(_withCursor.data(), cap);
 	if (toast) toast(_withCursor.data());
 	if (showCursor) for (int y = 0; y < 16; y++)
@@ -626,4 +628,49 @@ void Graphics::loadState(const uint8_t *&p, const uint8_t *end) {
 		p += len;
 	}
 }
+
+Graphics::Snap Graphics::snap() const {
+	Snap s;
+	s.screen = screen; s.bg = bg; s.bgPri = bgPri; s.bgCtl = bgCtl; s.pri = pri; s.cursor = _cursor; s.shown = _shown;
+	s.pal = pal; s.shownPal = _shownPal;
+	s.picNotValid = picNotValid; s.transitionPending = transitionPending; s.cursorVisible = cursorVisible; s.hasPending = hasPending; s.framesValid = framesValid;
+	s.curPic = curPic; s.curPort = curPort; s.nextSaved = nextSaved; s.showStyle = showStyle; s.pendingPolls = pendingPolls; s.palGeneration = palGeneration;
+	s.cursorX = cursorX; s.cursorY = cursorY; s.cursorNum = cursorNum; s.cursorHotX = cursorHotX; s.cursorHotY = cursorHotY;
+	s.ticks = ticks; s.lastWait = lastWait; s.zeroWaits = zeroWaits; s.timeBase = timeBase;
+	for (int i = 0; i < 15; i++) s.priBands[i] = priBands[i];
+	s.ports = ports; s.saved = saved; s.pending = pending;
+	s.frameCur = frameCur; s.framePrev = framePrev; s.textOverlay = textOverlay;
+	s.merged = _merged; s.remap = _remap; s.captionShown = captionShown;
+	return s;
+}
+
+void Graphics::restore(const Snap &s) {
+	screen = s.screen; bg = s.bg; bgPri = s.bgPri; bgCtl = s.bgCtl; pri = s.pri; _cursor = s.cursor; _shown = s.shown;
+	pal = s.pal; _shownPal = s.shownPal;
+	picNotValid = s.picNotValid; transitionPending = s.transitionPending; cursorVisible = s.cursorVisible; hasPending = s.hasPending; framesValid = s.framesValid;
+	curPic = s.curPic; curPort = s.curPort; nextSaved = s.nextSaved; showStyle = s.showStyle; pendingPolls = s.pendingPolls; palGeneration = s.palGeneration;
+	cursorX = s.cursorX; cursorY = s.cursorY; cursorNum = s.cursorNum; cursorHotX = s.cursorHotX; cursorHotY = s.cursorHotY;
+	ticks = s.ticks; lastWait = s.lastWait; zeroWaits = s.zeroWaits; timeBase = s.timeBase;
+	for (int i = 0; i < 15; i++) priBands[i] = s.priBands[i];
+	ports = s.ports; saved = s.saved; pending = s.pending;
+	frameCur = s.frameCur; framePrev = s.framePrev; textOverlay = s.textOverlay;
+	_merged = s.merged; _remap = s.remap; captionShown = s.captionShown;
+	dirty = true;
+}
+
+bool Graphics::celPixels(int viewNo, int loop, int celNo, std::vector<int> &px, int &w, int &h) {
+	const View *vw = view(viewNo);
+	if (!vw || loop < 0 || loop >= (int)vw->loops.size() || celNo < 0 || celNo >= (int)vw->loops[loop].cels.size()) return false;
+	const Cel &c = vw->loops[loop].cels[celNo];
+	auto rm = _remap.find(viewNo);
+	w = c.w; h = c.h;
+	px.assign((size_t)w * h, -1);
+	for (size_t i = 0; i < px.size() && i < c.px.size(); i++) {
+		uint8_t v = c.px[i];
+		if (v == c.clear) continue;
+		px[i] = rm != _remap.end() && v < rm->second.size() ? rm->second[v] : v;
+	}
+	return true;
+}
+
 } // namespace jones

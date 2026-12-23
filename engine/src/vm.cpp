@@ -174,6 +174,42 @@ Value Vm::exportOf(uint16_t script, uint16_t entry) {
 
 Value Vm::gameObject() { return exportOf(0, 0); }
 
+Value Vm::callExport(uint16_t script, uint16_t entry, const std::vector<Value> &args) {
+	ScriptRT *t = gameLoadScript(script);
+	if (entry >= t->s.exports.size()) throw VmError("export " + std::to_string(entry) + " missing in script " + std::to_string(script));
+	const Value acc = _acc, prev = _prev;
+	const int rest = _rest, base = _sp;
+	push(I((int)args.size()));
+	for (auto &a : args) push(a);
+	Frame nf;
+	nf.self = gameObject();
+	nf.argp = base;
+	nf.argc = (int)args.size();
+	nf.tempBase = _sp;
+	nf.sc = t;
+	nf.pc = t->s.exports[entry];
+	_rest = 0;
+	Value r;
+	try { r = run(nf); } catch (...) { _sp = base; _acc = acc; _prev = prev; _rest = rest; throw; }
+	_sp = base; _acc = acc; _prev = prev; _rest = rest;
+	return r;
+}
+
+void Vm::truncateScripts(size_t count) {
+	if (count < 3) count = 3;
+	while (_bySeg.size() > count) {
+		ScriptRT *sc = _bySeg.back();
+		_bySeg.pop_back();
+		if (!sc) continue;
+		for (auto it = _classes.begin(); it != _classes.end();) {
+			if (it->second && it->second->seg == sc->seg) it = _classes.erase(it); else ++it;
+		}
+		auto bn = _byNumber.find(sc->s.number);
+		if (bn != _byNumber.end() && bn->second == sc) _byNumber.erase(bn);
+		for (auto it = _scripts.begin(); it != _scripts.end(); ++it) if (it->get() == sc) { _scripts.erase(it); break; }
+	}
+}
+
 // Byte access that works for every kind of memory a string can live in. Stack and locals are arrays
 // of 16-bit words in this VM (a byte string stored there packs two characters per cell).
 int Vm::getByte(Value v, int i) {
@@ -490,7 +526,7 @@ Value Vm::run(Frame f) {
 		case opAdd: {
 			Value a = pop();
 			if (a.isInt() && _acc.isInt()) _acc = I(a.off + _acc.off);
-			else if (!a.isInt() && _acc.isInt()) { _acc = a; _acc.off = (uint16_t)(a.off + _acc.off); }
+			else if (!a.isInt() && _acc.isInt()) { const uint16_t n = _acc.off; _acc = a; _acc.off = (uint16_t)(a.off + n); }   // pointer + number (the number was lost: 2 x the offset)
 			else if (a.isInt() && !_acc.isInt()) _acc.off = (uint16_t)(a.off + _acc.off);
 			else throw VmError("add of two pointers\n" + where());
 			break;

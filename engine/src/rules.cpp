@@ -3,6 +3,7 @@
 //
 // Goal points: whoever sets goals after the first player must use at least as many goal points (the total of the four
 // sliders, shown as "Goal Points = N") as the first player did, so a later player can't pick easier goals.
+#include <cstdlib>
 #include "font5x7.h"
 #include "graphics.h"
 #include "kernels.h"
@@ -23,14 +24,17 @@ struct GoalRule {
 	int firstTotal() const { return known[0] ? total(0) : 0; }
 	struct Mark { int x, y, player; };              // where an earlier player set one goal (screen coordinates)
 	std::vector<Mark> marks;
-	std::string needText;                           // "NEED AT LEAST 250 - YOU 300"
+	std::string needText;                           // "Need 250   You 300"
+	int panelX = -1, panelY = -1;                   // a point of the goal panel's own blue (between two sliders)
 	std::vector<std::pair<int, std::string>> key;   // (player, short name) for the colour key
-	void clearPanel() { marks.clear(); key.clear(); needText.clear(); }
+	void clearPanel() { marks.clear(); key.clear(); needText.clear(); panelX = panelY = -1; }
 	uint16_t cachedScreenSeg = 0xffff;  // segment of the script that owns the goal screen, once recognised
 	Value stars[4], button;
 	bool found = false;
 	uint16_t winTop = 0, winLeft = 0;
 };
+
+const int kBannerFont = 0;   // the lettering of the goal screen ("Goal Points = 100")
 
 ScriptRT *scriptOfSeg(Vm &v, uint16_t seg) {
 	for (auto &e : v.resources().entries()) {
@@ -120,12 +124,13 @@ void registerRules(Vm &vm, Graphics &gfx) {
 			for (int k = 0; k < 4; k++) rule->marks.push_back({cx[k], bottom[k] - rule->vals[p][k] * travel[k] / 100, p});
 		}
 		if (rule->key.empty()) return;
-		rule->needText = "NEED " + std::to_string(rule->firstTotal()) + "  YOU " + std::to_string(goalTotal(v, *rule));
+		rule->needText = "Need " + std::to_string(rule->firstTotal()) + "   You " + std::to_string(goalTotal(v, *rule));
+		rule->panelX = (cx[0] + cx[1]) / 2; rule->panelY = bottom[0] - travel[0] / 2;
 	};
 	gfx.overlay = [rule, G](uint8_t *frame) {
 		if (!G->houseRules || rule->key.empty()) return;
 		// Player colours, mapped to the nearest entry of whatever palette the game has loaded right now.
-		static const int rgb[4][3] = {{0, 0, 0}, {20, 170, 60}, {250, 140, 10}, {250, 230, 20}};   // black, green, orange, yellow: all present in the goal screen palette
+		static const int rgb[4][3] = {{230, 230, 230}, {20, 170, 60}, {250, 140, 10}, {250, 230, 20}};   // white, green, orange, yellow: all present in the goal screen palette, all light enough for black digits
 		uint8_t col[4];
 		for (int p = 0; p < 4; p++) {
 			int best = 1 << 30; col[p] = 255;
@@ -135,38 +140,79 @@ void registerRules(Vm &vm, Graphics &gfx) {
 				if (d < best) { best = d; col[p] = (uint8_t)i; }
 			}
 		}
-		// top strip: colour key and the minimum
-		fillRect(frame, 2, 2, 317, 14, 255);
-		fillRect(frame, 3, 3, 316, 13, 0);
-		int x = 7;
-		int avail = 316 - 3 - 6 * (int)rule->needText.size() - 10 - x;
-		int nameChars = std::max(2, std::min(7, (avail / (int)rule->key.size() - 29) / 6));   // keep the key clear of the minimum
-		for (auto &kv : rule->key) {
-			fillRect(frame, x - 1, 4, x + 6, 11, 255);   // outlined so a black swatch still shows on the black strip
-			fillRect(frame, x, 5, x + 5, 10, col[kv.first]);
-			std::string t = std::to_string(kv.first + 1) + (kv.second.empty() ? "" : " " + kv.second.substr(0, nameChars));
-			drawText5x7(frame, x + 9, 5, t, 255);
-			x += 9 + 6 * (int)t.size() + 8;
-		}
-		drawText5x7(frame, 316 - 6 * (int)rule->needText.size() - 3, 5, rule->needText, 255);
-		// Marks on the meters: players 1 and 3 point in from the left, 2 and 4 from the right. With two earlier players
-		// each mark carries its number; with three there is only room for the colour (the key above names them).
-		const bool digits = rule->key.size() <= 2;
-		auto triangle = [&](int base, int y, bool left, uint8_t c, int grow) {   // base is 7 rows tall, narrowing to a point at the bar
-			for (int i = -grow; i < 6 + grow; i++) {
-				int half = (3 - (i < 0 ? 0 : i) / 2) + grow;
-				int px = base + (left ? i : -i);
-				for (int dy = -half; dy <= half; dy++)
-					if (px >= 0 && px < 320 && y + dy >= 0 && y + dy < 200) frame[(y + dy) * 320 + px] = c;
+		// Top strip, black like the screen's frame, edged like the game's panels (a light rim inside a black line), the
+		// game's own lettering in white. Left: each earlier player's badge and name; right: the minimum and your total.
+		auto nearest = [&](int r, int g, int b) {
+			int best = 1 << 30; uint8_t c = 0;
+			for (int i = 1; i < 255; i++) {
+				int dr = G->pal.r[i] - r, dg = G->pal.g[i] - g, db = G->pal.b[i] - b;
+				int d = dr * dr + dg * dg + db * db;
+				if (d < best) { best = d; c = (uint8_t)i; }
 			}
+			return c;
+		};
+		auto shade = [&](uint8_t c, int pct) {   // the palette colour nearest to c made lighter (pct > 100) or darker
+			auto f = [&](int x) { x = x * pct / 100; return x > 255 ? 255 : x; };
+			return nearest(f(G->pal.r[c]) + (pct > 100 ? 30 : 0), f(G->pal.g[c]) + (pct > 100 ? 30 : 0), f(G->pal.b[c]) + (pct > 100 ? 30 : 0));
+		};
+		uint8_t blue = rule->panelX >= 0 ? frame[rule->panelY * 320 + rule->panelX] : nearest(80, 112, 224);
+		uint8_t black = nearest(0, 0, 0), white = nearest(255, 255, 255);
+		uint8_t rimLight = shade(blue, 130), rimDark = shade(blue, 55);
+		// a badge like the game's "2" tiles: the colour, a light top-left edge, a dark bottom-right edge, a black outline
+		auto badge = [&](int x0, int y0, int x1, int y1, uint8_t c) {
+			fillRect(frame, x0, y0, x1, y1, black);
+			fillRect(frame, x0 + 1, y0 + 1, x1 - 1, y1 - 1, shade(c, 55));
+			fillRect(frame, x0 + 1, y0 + 1, x1 - 2, y1 - 2, shade(c, 135));
+			fillRect(frame, x0 + 2, y0 + 2, x1 - 2, y1 - 2, c);
+		};
+		const int font = kBannerFont, top = 1, bottom = 16;   // the strip covers rows 1..16 (the map's top edge)
+		fillRect(frame, 1, top, 318, bottom, black);
+		fillRect(frame, 2, top + 1, 317, bottom - 1, rimLight);
+		fillRect(frame, 3, top + 2, 317, bottom - 1, rimDark);
+		fillRect(frame, 3, top + 2, 316, bottom - 2, black);
+		const int ty = top + 4;
+		int needW = G->textWidth(rule->needText, font);
+		G->drawTextInto(frame, rule->needText, 316 - 5 - needW, ty, white, font);
+		int x = 7;
+		int room = 316 - 5 - needW - 14 - x;   // keep the names clear of the minimum
+		for (auto &kv : rule->key) {
+			int each = room / (int)rule->key.size() - 16;
+			std::string t = kv.second.empty() ? std::string("Player") : kv.second;
+			while (t.size() > 1 && G->textWidth(t, font) > each) t.pop_back();
+			badge(x, ty - 1, x + 10, ty + 9, col[kv.first]);
+			drawText5x7(frame, x + 3, ty + 1, std::to_string(kv.first + 1), black);
+			G->drawTextInto(frame, t, x + 14, ty, white, font);
+			x += 14 + G->textWidth(t, font) + 14;
+		}
+		// Marks on the meters: a numbered badge with a point at the bar, players 1 and 3 from the left, 2 from the right. A
+		// badge that would cover another one at its bar goes to the other side, else just below (or above) it: never
+		// further out, where it would run into the next meter.
+		const int w = 9, h = 11, gap = 2;   // badge width and height; the point's length
+		struct Placed { int x, y; bool left; };
+		std::vector<Placed> placed;
+		auto clash = [&](int x, int y, bool left) {
+			for (auto &q : placed) if (q.x == x && q.left == left && std::abs(q.y - y) < h) return true;
+			return false;
 		};
 		for (auto &m : rule->marks) {
 			bool left = m.player % 2 == 0;
-			int slot = digits ? 0 : m.player / 2;   // 0 near the bar, 1 one mark further out
-			int base = m.x + (left ? -3 - 6 : 3 + 6) + (left ? -1 : 1) * slot * 8;
-			triangle(base, m.y, left, 255, 1);
-			triangle(base, m.y, left, col[m.player], 0);
-			if (digits) drawText5x7(frame, left ? base - 7 : base + 3, m.y - 3, std::to_string(m.player + 1), 255);
+			int y = m.y;
+			if (clash(m.x, y, left)) {
+				if (!clash(m.x, y, !left)) left = !left;
+				else for (int step = 1; step < 4; step++) {
+					if (!clash(m.x, m.y + step * h, left)) { y = m.y + step * h; break; }
+					if (!clash(m.x, m.y - step * h, left)) { y = m.y - step * h; break; }
+				}
+			}
+			placed.push_back({m.x, y, left});
+			int x0 = left ? m.x - 4 - gap - w : m.x + 4 + gap;
+			int y0 = y - h / 2;
+			badge(x0, y0, x0 + w - 1, y0 + h - 1, col[m.player]);
+			for (int i = 0; i < gap; i++) {   // the point, black, at the badge's middle row
+				int px = left ? x0 + w + i : x0 - 1 - i;
+				for (int dy = -1 + i; dy <= 1 - i; dy++) if (px >= 0 && px < 320 && y + dy >= 0 && y + dy < 200) frame[(y + dy) * 320 + px] = black;
+			}
+			drawText5x7(frame, x0 + 2, y0 + 2, std::to_string(m.player + 1), black);
 		}
 	};
 	gfx.eventFilter = [rule, G](Vm &v, const InputEvent &e) {

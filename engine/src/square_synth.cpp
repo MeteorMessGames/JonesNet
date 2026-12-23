@@ -162,7 +162,7 @@ private:
 
 class SierraSquareSynth : public Synth {
 public:
-	SierraSquareSynth(int voices, std::vector<uint8_t> patch) : _nv(voices), _patch(std::move(patch)) {}
+	SierraSquareSynth(int voices, std::vector<uint8_t> patch, bool cd) : _nv(voices), _patch(std::move(patch)), _cd(cd) {}
 
 	int hardwareVoices() const override { return _nv; }
 
@@ -175,7 +175,7 @@ public:
 		case 10: c.pan = val; break;
 		case 64: sustain(ch, val); break;
 		case 75: setVoices(ch, val); break;
-		case 120: case 123:
+		case 123:   // (the drivers ignore controller 120)
 			for (int v = 0; v < _nv; v++) if (_v[v].ch == ch && _v[v].note != kNone) voiceOff(v);
 			break;
 		default: break;
@@ -230,7 +230,7 @@ protected:
 	struct Chan { int prog = 0, vol = 15, pan = 64, sustain = 0, pending = 0, last = 0, bendAmt = 0; bool bendUp = false; };
 	struct Voice {
 		int ch = kNone, note = kNone;
-		bool sustained = false, released = false;
+		bool sustained = true, released = false;   // the drivers load with every voice marked sustained (FF)
 		uint16_t age = 0, relAge = 0;
 		int env = 0, envPos = 0, envCount = 0, envLevel = 0, velLevel = 0;
 	};
@@ -240,6 +240,7 @@ protected:
 	std::vector<Chan> _ch;
 	int _master = 15;
 	bool _enabled = true;
+	bool _cd;   // follow the CD driver revision (else the floppy one's quirks)
 
 	Chan &chan(int ch) { if ((int)_ch.size() <= ch) _ch.resize(ch + 1); return _ch[ch]; }
 
@@ -294,7 +295,8 @@ protected:
 	void sustain(int ch, int val) {
 		chan(ch).sustain = val;
 		if (val) return;
-		for (int v = 0; v < _nv; v++) if (_v[v].ch == ch && _v[v].sustained) { _v[v].sustained = false; _v[v].released = true; }
+		// the floppy drivers (TANDY3V.DRV 0b9f, CMS) skip the owner check: every channel's held notes are let go
+		for (int v = 0; v < _nv; v++) if ((_v[v].ch == ch || !_cd) && _v[v].sustained) { _v[v].sustained = false; _v[v].released = true; }
 	}
 
 	// Envelope step: {level, ticks} pairs from patch.101; ticks 0xFE holds until note off, level 0xFF ends the note.
@@ -368,7 +370,8 @@ protected:
 		for (int v = 0; v < _nv && n > 0; v++) if (_v[v].ch == ch && _v[v].note == kNone) { _v[v].ch = kNone; n--; }
 		while (n > 0) {
 			int pick = -1; uint16_t best = 0;
-			for (int v = 0; v < _nv; v++) if (_v[v].ch == ch) { uint16_t a = stealAge(v); if (pick < 0 || a >= best) { best = a; pick = v; } }
+			// the floppy drivers never keep the best age found (TANDY3V.DRV 0b5d): the channel's last voice goes
+			for (int v = 0; v < _nv; v++) if (_v[v].ch == ch) { uint16_t a = _cd ? stealAge(v) : 0; if (pick < 0 || a >= best) { best = a; pick = v; } }
 			if (pick < 0) break;
 			voiceOff(pick);
 			_v[pick].ch = kNone;
@@ -397,7 +400,7 @@ protected:
 
 class CmsSynth : public SierraSquareSynth {
 public:
-	explicit CmsSynth(std::vector<uint8_t> patch) : SierraSquareSynth(12, std::move(patch)) {
+	CmsSynth(std::vector<uint8_t> patch, bool cd) : SierraSquareSynth(12, std::move(patch), cd) {
 		for (int chip = 0; chip < 2; chip++) {
 			for (int r = 0; r < 0x1f; r++) write(chip, r, 0);
 			write(chip, 0x14, 0xff);   // all frequency outputs on
@@ -444,7 +447,7 @@ private:
 
 class TandySynth : public SierraSquareSynth {
 public:
-	explicit TandySynth(std::vector<uint8_t> patch) : SierraSquareSynth(3, std::move(patch)) {
+	TandySynth(std::vector<uint8_t> patch, bool ps1, bool cd) : SierraSquareSynth(3, std::move(patch), cd), _ps1(ps1) {
 		for (int v = 0; v < 4; v++) _chip.write(0x90 | (v << 5) | 15);
 	}
 	void render(int16_t *out, int frames) override {
@@ -470,13 +473,21 @@ private:
 		_chip.write(0x80 | (v << 5) | (d & 15));
 		_chip.write((d >> 4) & 0x3f);
 	}
-	void writeLevel(int v, int a, int) override { _chip.write(0x90 | (v << 5) | (15 - a)); }
+	// ibmps1.drv (WriteVoiceAttenuation, 1000:0e87) passes the level through its table at 0297 first: full level is
+	// -10 dB and fades are about 2/3 as steep.
+	static constexpr uint8_t kPs1Level[16] = {0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 8, 8, 9, 10, 10};
+	bool _ps1;
+	void writeLevel(int v, int a, int) override {
+		if (_ps1) a = kPs1Level[std::max(0, std::min(15, a))];
+		_chip.write(0x90 | (v << 5) | (15 - a));
+	}
 };
 
 // PC speaker, as Sierra's std.drv drives it: one tone on PIT channel 2, owned by one channel at a time (the one
 // controller 75 gives the voice to), no velocity and no envelope; volume only switches it off.
 class SpeakerSynth : public Synth {
 public:
+	explicit SpeakerSynth(bool cd) : _cd(cd) {}
 	int hardwareVoices() const override { return 1; }
 	void program(int, int) override {}
 	void control(int ch, int cc, int val) override {
@@ -505,6 +516,7 @@ public:
 	void noteOff(int, int key) override { if (_note == key) stop(); }   // the driver does not check the channel
 	void pitchBend(int ch, int value) override {
 		if (_owner != ch) return;
+		value &= ~0x7f;                                  // std.drv (1000:042d) keeps only the high 7 bits: MSB x 128
 		_bendUp = value > 0x2000;
 		_bend = value == 0x2000 ? 0 : (_bendUp ? value - 0x2000 : 0x2000 - value) / 0xab;
 		if (_note) start(_note);                         // retune the sounding note
@@ -527,7 +539,7 @@ public:
 private:
 	static constexpr float kGain = 9000.0f;
 	int _owner = -1, _note = 0, _bend = 0;
-	bool _bendUp = false, _volOn = true;
+	bool _bendUp = false, _volOn = true, _cd;
 	double _freq = 0, _phase = 0;
 	DcBlock _dc;
 	void stop() { _note = 0; _freq = 0; }
@@ -541,7 +553,11 @@ private:
 		}
 		if (idx >= 381) return;                          // past the table (the driver would read its own variables)
 		if (!_volOn) return;
-		_freq = 1193182.0 / (1331000 / kSpeakerPitch[idx]);
+		// STD.DRV (floppy) holds true note pitches but divides by the CD's 1331000, so it plays about two semitones
+		// flat: its table is the CD's 8 entries lower, with 33..36 below the CD's first entry.
+		static constexpr uint16_t kFloppyLow[8] = {33, 33, 34, 34, 35, 35, 36, 36};
+		const int hz = _cd ? kSpeakerPitch[idx] : idx < 8 ? kFloppyLow[idx] : kSpeakerPitch[idx - 8];
+		_freq = 1193182.0 / (1331000 / hz);
 	}
 };
 
@@ -554,16 +570,16 @@ bool patchOk(const std::vector<uint8_t> &p) {
 
 } // namespace
 
-std::unique_ptr<Synth> makeCmsSynth(const std::vector<uint8_t> &patch) {
+std::unique_ptr<Synth> makeCmsSynth(const std::vector<uint8_t> &patch, bool cd) {
 	if (!patchOk(patch)) return nullptr;
-	return std::make_unique<CmsSynth>(patch);
+	return std::make_unique<CmsSynth>(patch, cd);
 }
 
-std::unique_ptr<Synth> makeSpeakerSynth() { return std::make_unique<SpeakerSynth>(); }
+std::unique_ptr<Synth> makeSpeakerSynth(bool cd) { return std::make_unique<SpeakerSynth>(cd); }
 
-std::unique_ptr<Synth> makeTandySynth(const std::vector<uint8_t> &patch) {
+std::unique_ptr<Synth> makeTandySynth(const std::vector<uint8_t> &patch, bool ps1, bool cd) {
 	if (!patchOk(patch)) return nullptr;
-	return std::make_unique<TandySynth>(patch);
+	return std::make_unique<TandySynth>(patch, ps1, cd);
 }
 
 } // namespace jones

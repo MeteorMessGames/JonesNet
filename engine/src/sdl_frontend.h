@@ -1,6 +1,7 @@
 // SDL2 host: window, 8-bit to RGB presentation, keyboard/mouse events, pacing to the 60 Hz game clock.
 #pragma once
 #include "graphics.h"
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <vector>
@@ -60,7 +61,27 @@ public:
 	void setInputSource(std::function<bool(long poll, InputEvent &e, int &mx, int &my)> s);
 	bool hasInputSource() const { return (bool)_source; }
 	void setTurbo(bool on);
+	void hurry(int ms) { if (!_turbo) _start -= ms; }   // the next frames come ms sooner (a live watcher catching up gently)
 	void flushInput() { _queue.clear(); }
+	// Online, while another player's turn plays: the middle button opens the game's own goal meter (1) and the right
+	// button its statistics (2), for a look that is undone afterwards (the host's peek handler does that). The request
+	// is taken in pump() and carried out at the next safe point (servicePeek: the start of a poll, or a wait for the
+	// other player's moves), never in the middle of a kernel call. While it runs (beginPeek .. endPeek) the game is
+	// fed live from the keyboard and mouse: the replay's source, poll hook, taps and the sound clock are passed by,
+	// and its poll count, clock and pacing are put back afterwards.
+	void setPeek(std::function<void(int)> p) { _peek = std::move(p); }
+	void servicePeek();
+	bool peeking() const { return _peeking; }
+	struct PeekSave { long polls = 0; int lastTicks = 0; int64_t start = 0; bool turbo = false, ignoreInput = false; int mx = 0, my = 0; std::vector<InputEvent> queue; };
+	void beginPeek(PeekSave &s);
+	void endPeek(const PeekSave &s);
+	// A button the host draws on a game screen (online: DETAILS beside the goal meter's DONE), at game coordinates.
+	// It behaves as the game's own buttons: held while the left button is down on it (released off it: nothing),
+	// acts on release over it. Its clicks never reach the game.
+	void setHostButton(int x, int y, int w, int h, std::function<bool()> visible, std::function<void()> action, std::function<void()> changed) {
+		_hb = HostButton{x, y, w, h, std::move(visible), std::move(action), std::move(changed)};
+	}
+	bool hostButtonHeld() const { return _hb.held; }
 	// Online setup: press and release the left button at a game position, as if the player had clicked there.
 	void injectClick(int x, int y);
 	void pump() override;
@@ -82,7 +103,12 @@ public:
 	// The "sending turn" screen: the store's computer with a green message and animated dots, shown until done() is true
 	// (and at least minMs). Input is read and dropped; the window stays alive.
 	void setComputer(const SkinImage &im, bool smooth);
-	void sendingScreen(const std::function<bool()> &done, int minMs = 3000);
+	// The online game-over screen: the title logo, Jones leaping (the win scene's figure) and its stars, from the game files.
+	void setGameOverArt(const SkinImage &logo, const SkinImage &jones, const SkinImage stars[5]);
+	struct Standing { std::string name; int pct[4] = {0, 0, 0, 0}; bool winner = false; };
+	// GAME OVER, who won, in which week, and every player's goals at the end; until OK (Enter, Esc or a click).
+	void gameOverScreen(const std::string &winner, int week, const std::vector<Standing> &rows);
+	void sendingScreen(const std::function<bool()> &done, int minMs = 3000, int quietMs = 0);   // quietMs: the game picture stays up this long first (shown only if it takes longer)
 	// Update screens. computerScreen: the store's computer with a word on its monitor (DOWNLOADING, INSTALLING ...),
 	// a line under it, and a progress bar when pct >= 0. step() is called every frame, fills those in and returns
 	// true when the work is done. With cancellable, Esc or the Cancel button returns false.
@@ -102,7 +128,14 @@ public:
 	void gameMenu(bool on) { _gameMenu = on; }
 	void setPromptLog(std::function<std::vector<std::string>()> f) { _promptLog = std::move(f); }   // lines shown above the typing box of the next prompt (the chat log), refreshed every frame
 	void joystick(bool on) { _joyOn = on; }   // gamepad events for the game (replay rules 4; older online games get none)
-	void chatKeys(bool on) { _chatKeys = on; }   // online games: Enter opens the chat box (hotkey 2), F2 the chat log (hotkey 3)
+	void chatKeys(bool on) { _chatKeys = on; if (!on) closeChat(); }   // online games: Enter opens the chat box (hotkey 2), F2 the chat log (hotkey 3)
+	// In-game chat box (online games, with a send function set): Enter opens it over the running game, typed keys and
+	// the mouse wheel go to it (the game keeps the mouse), Enter sends, Esc closes. The host draws it from chatBox().
+	struct ChatBox { bool open = false; std::string text; int scroll = 0; };   // scroll: lines back from the newest
+	void setChatSend(std::function<void(const std::string &)> f) { _chatSend = std::move(f); if (!_chatSend) closeChat(); }
+	const ChatBox &chatBox() const { return _chatBox; }
+	void clampChatScroll(int maxScroll) { _chatBox.scroll = std::max(0, std::min(_chatBox.scroll, maxScroll)); }
+	void closeChat() { _chatBox.open = false; _chatBox.text.clear(); _chatBox.scroll = 0; }
 	void escToGame(bool on) override { _escGame = on; }
 	bool pollRaw(InputEvent &out) override { pump(); if (_queue.empty()) return false; out = _queue.front(); _queue.erase(_queue.begin()); return true; }
 	void hotkey(int k) override { if (_hotkey) _hotkey(k); }
@@ -137,6 +170,9 @@ public:
 	// and tools/jctl.sh. Status text (online state, dialog, week...) comes from the function given here.
 	void ctlOpen(const std::string &path);
 	void setCtlStatus(std::function<std::string()> f) { _ctlStatus = std::move(f); }
+	// Whether the mouse wheel scrolls the game's open list (it is sent as Up/Down arrow keys; on the board those keys
+	// move the pointer from building to building, so only while a scrolling list is open).
+	void setWheelScrolls(std::function<bool()> f) { _wheelScrolls = std::move(f); }
 
 private:
 	void ctlPoll();
@@ -148,6 +184,16 @@ private:
 	::_SDL_Joystick *_ctlJoy = nullptr;   // virtual gamepad for "pad" commands
 	void toGame(int wx, int wy, int &gx, int &gy) const;
 	void presentCrt();
+	void hostLogical(int w, int h);   // a host screen's logical size; with CRT on, 640x480 screens draw into _hostTex
+	void presentHost();
+	void currentLogical(int &w, int &h);
+	void presentWindow();
+	void syncWindowSize();
+	int _seenWinW = 0, _seenWinH = 0, _seenOutW = 0, _seenOutH = 0;   // syncWindowSize: sizes at the last present
+	SDL_Texture *_hostTex = nullptr, *_hostOutTex = nullptr;
+	bool _hostOn = false;
+	int _hostOutW = 0, _hostOutH = 0;
+	std::vector<uint32_t> _hostPx, _hostOut;
 	void dirtyFrame();
 	void applyLogicalSize();
 	void restoreLogical(int w, int h);
@@ -155,6 +201,8 @@ private:
 	void drawBackdrop();
 	void drawAvatar(int i, int x, int y, int w, int h);
 	SDL_Texture *_board = nullptr, *_av[4] = {}, *_computer = nullptr;
+	SDL_Texture *_goLogo = nullptr, *_goJones = nullptr, *_goStar[5] = {};
+	int _goLogoW = 0, _goLogoH = 0, _goJonesW = 0, _goJonesH = 0, _goStarW = 0, _goStarH = 0;
 	int _compW = 0, _compH = 0;
 	bool _captureF1 = false, _gameMenu = false, _escGame = false, _chatKeys = false;
 	bool _gameStyle = false, _compact = false;
@@ -168,10 +216,23 @@ private:
 	SDL_Texture *_tex = nullptr;
 	std::vector<uint32_t> _rgb;
 	std::vector<InputEvent> _queue;
+	std::function<void(int)> _peek;
+	bool _peeking = false;
+	int _peekWanted = 0;
+	struct HostButton {
+		int x = 0, y = 0, w = 0, h = 0;
+		std::function<bool()> visible;
+		std::function<void()> action, changed;
+		bool armed = false, held = false;
+		bool inside(int px, int py) const { return px >= x && px < x + w && py >= y && py < y + h; }
+	} _hb;
 	int _mx = 160, _my = 100, _mods = 0;
 	bool _quit = false;
 	std::function<void(int)> _hotkey;
 	std::function<std::vector<std::string>()> _promptLog;
+	std::function<void(const std::string &)> _chatSend;
+	ChatBox _chatBox;
+	bool chatBoxEvent(const SDL_Event &ev);   // true when the open chat box took the event
 	std::function<void(int)> _tickHook;
 	std::function<void(long, const InputEvent *, int, int)> _tap;
 	std::function<void(long, const InputEvent *, int, int)> _recTap;
@@ -185,6 +246,7 @@ private:
 	std::function<void(long)> _pollHook;
 	std::function<bool(long, InputEvent &, int &, int &)> _source;
 	bool _turbo = false, _ignoreInput = false;
+	std::function<bool()> _wheelScrolls;
 	int _lastTicks = 0;
 	uint64_t _lastShown = 0;
 	long _polls = 0;

@@ -49,11 +49,12 @@ public:
 		case 10: c.pan = val; break;   // stored; OPL2 is mono
 		case 64:
 			c.sustain = val;
-			if (!val) for (int v = 0; v < 9; v++) if (_v[v].ch == ch && _v[v].held) release(v);
+			// ADL.DRV (floppy, 1000:17f1) lets go of every channel's held notes
+			if (!val) for (int v = 0; v < 9; v++) if ((_v[v].ch == ch || !_cd) && _v[v].held) release(v);
 			break;
 		case 75: setVoices(ch, val); break;
-		case 120: case 123:
-			for (int v = 0; v < 9; v++) if (_v[v].ch == ch && _v[v].note != kNone) release(v);
+		case 123:   // (the drivers ignore controller 120); ADL.DRV's release skips held voices (1000:186c)
+			for (int v = 0; v < 9; v++) if (_v[v].ch == ch && _v[v].note != kNone && (_cd || !_v[v].held)) release(v);
 			break;
 		default: break;
 		}
@@ -86,7 +87,15 @@ public:
 		}
 	}
 
-	void silence(int ch) override { control(ch, 123, 0); }
+	// The sound system stopping a sound: every voice of the channel goes, held or not.
+	void silence(int ch) override { for (int v = 0; v < 9; v++) if (_v[v].ch == ch && _v[v].note != kNone) release(v); }
+	// The game's volume 0..15 (adl.drv MasterVolume, 1000:1595): part of every voice's level, sounding voices
+	// refreshed. At 0 the level still rounds to a faint note, as on the card.
+	bool masterVolume(int v) override {
+		_master = std::max(0, std::min(15, v));
+		for (int k = 0; k < 9; k++) if (_v[k].note != kNone) update(k, _v[k].note, true);
+		return true;
+	}
 
 	void tick() override { for (auto &o : _v) if (o.note != kNone) o.age++; }
 
@@ -170,8 +179,8 @@ private:
 	// Instrument: two operators of 13 bytes {ksl, mult, feedback, attack, sustain level, sustain (EG type),
 	// decay, release, output level, AM, vibrato, KSR, connection}, then the two waveforms.
 	void loadPatch(int v, int prog) {
-		if (prog >= _count) return;
-		const uint8_t *p = &_bank[prog * 28];
+		static const uint8_t kZero[28] = {};   // past the bank the drivers read their zeroed patch space: silent
+		const uint8_t *p = prog < _count ? &_bank[prog * 28] : kZero;
 		Voice &o = _v[v];
 		o.additive = p[12] == 0;
 		o.kslM = p[0]; o.tlM = 63 - (p[8] & 63);

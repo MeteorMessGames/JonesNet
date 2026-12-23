@@ -167,6 +167,7 @@ struct SoundSystem::Playing {
 	uint32_t tick = 0;
 	int slot = 0;
 	bool playing = false, paused = false, infinite = false;
+	int pauses = 0;   // counted pauses (see pause)
 	int loopsLeft = 1;
 	int vol = 127;
 	int signal = 0, dataInc = 0;
@@ -186,7 +187,8 @@ SoundSystem::SoundSystem(const ResourceManager &rm) : _rm(rm) {
 		{"mt32", "Roland MT-32", DeviceKind::Music, 0x0c, true, "emulated with Munt when the MT-32 ROM files are present, otherwise MT-32 timbres mapped onto a General MIDI soundfont"},
 		{"gm", "General MIDI (soundfont)", DeviceKind::Music, 0x0c, true, "General MIDI soundfont synthesizer"},
 		{"cms", "Creative Music System / Game Blaster", DeviceKind::Music, 0x09, false, "two SAA1099 chips, 12 voices, stereo, as Sierra's cms.drv plays them"},
-		{"tandy", "Tandy 3-voice / IBM PS/1", DeviceKind::Music, 0x13, false, "SN76496, 3 tone voices, as Sierra's tandy3v.drv / ibmps1.drv play them (same chip and driver logic)"},
+		{"tandy", "Tandy 3-voice", DeviceKind::Music, 0x13, false, "SN76496, 3 tone voices, as Sierra's tandy3v.drv plays them"},
+		{"ps1", "IBM PS/1", DeviceKind::Music, 0x13, false, "the Tandy chip and driver logic, with ibmps1.drv's own volume curve (quieter, gentler fades)"},
 		{"speaker", "PC speaker", DeviceKind::Music, 0x12, false, "one square-wave voice, as Sierra's std.drv plays it"},
 		{"dac-sb", "Sound Blaster digital audio", DeviceKind::Speech, -1, false, "speech and digital effects"},
 		{"dac-tandy", "Tandy / IBM PS/1 digital audio", DeviceKind::Speech, -1, false, "speech through the 6-bit 7 kHz DAC both machines used"},
@@ -273,7 +275,7 @@ SoundSystem::~SoundSystem() { _timed = nullptr; _synth.reset(); if (_sfBase) tsf
 
 bool SoundSystem::implemented(const std::string &key) const {
 	if (speechImplemented(key)) return true;
-	if (key == "speaker" || key == "adlib" || key == "sb" || key == "cms" || key == "tandy") return true;
+	if (key == "speaker" || key == "adlib" || key == "sb" || key == "cms" || key == "tandy" || key == "ps1") return true;
 	if (key == "mt32" && !findMt32Roms(mt32RomDirs()).control.empty()) return true;
 	if (key == "mt32" || key == "gm") return !findSoundfont().empty();
 	return false;
@@ -299,18 +301,18 @@ std::vector<std::string> SoundSystem::mt32RomDirs() const {
 }
 
 std::unique_ptr<Synth> SoundSystem::makeSynth(const std::string &key) {
-	if (key == "speaker") return makeSpeakerSynth();
-	if (key == "cms" || key == "tandy") {   // both drivers take their envelopes from patch.101
+	// The CD and floppy releases ship different revisions of the drivers; follow the music data's release.
+	const bool cd = _rm.hasSet(0) || _rm.hasSet(1) ? _rm.policy().sound == 1 : _rm.layout() == "4/28";
+	if (key == "speaker") return makeSpeakerSynth(cd);
+	if (key == "cms" || key == "tandy" || key == "ps1") {   // the drivers take their envelopes from patch.101
 		std::vector<uint8_t> d;
 		if (const ResEntry *e = _rm.find((uint8_t)ResType::Patch, 101)) _rm.read(*e, d);
-		return key == "cms" ? makeCmsSynth(d) : makeTandySynth(d);
+		return key == "cms" ? makeCmsSynth(d, cd) : makeTandySynth(d, key == "ps1", cd);
 	}
 	if (key == "adlib" || key == "sb") {   // AdLib and Sound Blaster FM are the same chip
 		std::vector<uint8_t> d;
 		if (const ResEntry *e = _rm.find((uint8_t)ResType::Patch, 3)) _rm.read(*e, d);
 		if (d.size() < 1344) return nullptr;
-		// The CD and floppy releases ship different revisions of the driver; follow the music data's release.
-		bool cd = _rm.hasSet(0) || _rm.hasSet(1) ? _rm.policy().sound == 1 : _rm.layout() == "4/28";
 		return makeAdlibSynth(d, cd);
 	}
 	if (key == "mt32") {   // the real module's sound, from the user's own ROM files
@@ -362,14 +364,14 @@ void SoundSystem::masterVolume(int v) {
 int SoundSystem::polyphony() const {
 	// std.drv 1, tandy3v.drv / ibmps1.drv 3, adl.drv / sndblast.drv 9, cms.drv 12, mt32.drv 32 (GM: as MT-32).
 	if (_musicKey == "speaker") return 1;
-	if (_musicKey == "tandy") return 3;
+	if (_musicKey == "tandy" || _musicKey == "ps1") return 3;
 	if (_musicKey == "sb") return 9;
 	if (_musicKey == "cms") return 12;
 	return 32;
 }
 
 std::string SoundSystem::selectMusic(const std::string &key0) {
-	std::string key = key0 == "adlib" ? "sb" : key0 == "ps1" ? "tandy" : key0;
+	std::string key = key0 == "adlib" ? "sb" : key0;
 	// Preference order when the requested output is not available yet.
 	std::vector<std::string> order{key, "sb", "mt32", "gm", "speaker"};
 	for (auto &k : order) {
@@ -493,6 +495,7 @@ void SoundSystem::play(int handle, int loop, int volume) {
 	p.next = 0; p.tick = 0; p.elapsed = 0;
 	p.playing = !p.song.events.empty();
 	p.paused = false;
+	p.pauses = 0;
 	p.infinite = loop == -1 || loop == 0xffff;
 	p.loopsLeft = loop > 0 && loop != 0xffff ? loop : 1;
 	p.vol = volume;
@@ -527,10 +530,11 @@ void SoundSystem::reset() {
 	_vmTick = 0; _tickFrac = 0;
 }
 
-void SoundSystem::pause(int handle, bool on) {
+void SoundSystem::pause(int handle, bool on, bool counted) {
 	std::lock_guard<std::mutex> lk(_mu);
 	auto setp = [&](Playing &p) {
-		p.paused = on;
+		if (counted) { if (on) p.pauses++; else if (p.pauses > 0) p.pauses--; p.paused = p.pauses > 0; }
+		else p.paused = on;
 		if (on && _synth) for (int c = 0; c < 16; c++) _synth->silence(p.slot * 16 + c);
 	};
 	if (handle == 0) for (auto &p : _sounds) { if (p) setp(*p); }
@@ -822,6 +826,7 @@ int SoundSystem::speechPosition() {
 
 void SoundSystem::advanceTo(uint32_t tick) {
 	std::lock_guard<std::mutex> lk(_mu);
+	if (_vmTick < tick) _lastAdvance = std::chrono::steady_clock::now();
 	while (_vmTick < tick) {
 		_vmTick++;
 		if (_timed) _timed->tickNow = _vmTick;
@@ -891,6 +896,7 @@ void SoundSystem::render(int16_t *out, int frames) {
 			}
 			_fadeOut -= n;
 		}
+		mixClick(out, frames);
 		return;
 	}
 	renderNow(out, frames);
@@ -898,15 +904,45 @@ void SoundSystem::render(int16_t *out, int frames) {
 		int g = (kPauseFade - _fadeIn) * 256 / kPauseFade;
 		out[2 * i] = (int16_t)(out[2 * i] * g >> 8); out[2 * i + 1] = (int16_t)(out[2 * i + 1] * g >> 8);
 	}
+	mixClick(out, frames);
+}
+
+void SoundSystem::mixClick(int16_t *out, int frames) {   // under the lock
+	for (int i = 0; i < frames * 2 && _clickPos < _click.size(); i++, _clickPos++) {
+		int v = out[i] + _click[_clickPos] * _sfxGain / 100;
+		out[i] = (int16_t)std::max(-32768, std::min(32767, v));
+	}
 }
 
 void SoundSystem::renderNow(int16_t *out, int frames) {
 	std::fill(out, out + frames * 2, (int16_t)0);
 	const int perTick = kSampleRate / 60;   // 735 frames
 	int done = 0;
+	// The game's clock stopped (see _stalled): fade the music out and hold it; fade it back in when the clock moves.
+	const bool stall = _external && _timed && _vmTick > 0 &&
+	                   std::chrono::steady_clock::now() - _lastAdvance > std::chrono::milliseconds(kStallMs);
+	if (stall && !_stalled) { _stalled = true; _stallFadeOut = kPauseFade; LOGI("music held: the game's clock stopped"); }
+	if (!stall && _stalled) { _stalled = false; _stallFadeIn = kPauseFade; }
 	while (done < frames) {
 		int n = std::min(frames - done, perTick - _tickFrac);
+		if (_stalled) {   // held: only the fade-out is rendered, the rest stays silent and the music's timeline does not move
+			int f = std::min(n, _stallFadeOut);
+			if (_synth && f > 0) {
+				_synth->render(out + done * 2, f);
+				for (int i = 0; i < f; i++) {
+					int g = (_stallFadeOut - i) * 256 / kPauseFade;
+					out[2 * (done + i)] = (int16_t)(out[2 * (done + i)] * g >> 8); out[2 * (done + i) + 1] = (int16_t)(out[2 * (done + i) + 1] * g >> 8);
+				}
+				_stallFadeOut -= f;
+			}
+			done += n;
+			continue;
+		}
 		if (_synth) _synth->render(out + done * 2, n);
+		for (int i = 0; i < n && _stallFadeIn > 0; i++, _stallFadeIn--) {
+			int g = (kPauseFade - _stallFadeIn) * 256 / kPauseFade;
+			out[2 * (done + i)] = (int16_t)(out[2 * (done + i)] * g >> 8); out[2 * (done + i) + 1] = (int16_t)(out[2 * (done + i) + 1] * g >> 8);
+		}
 		done += n;
 		_tickFrac += n;
 		if (_tickFrac >= perTick) {

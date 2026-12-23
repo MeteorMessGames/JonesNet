@@ -36,6 +36,29 @@ bool loadSkin(ResourceManager &rm, SdlFrontend &fe) {
 		for (uint8_t px : c.px) av[i].argb.push_back(px == c.clear ? 0u : argb(v.palette, px));
 	}
 	fe.setSkin(board, av);
+	// The online game-over screen's art: the title logo from the opening picture (pic 0, its box and shadow, the pink
+	// backdrop cut out), Jones leaping from the win scene (view 609 loop 2 cel 0) and its five star colours (loop 1).
+	{
+		SkinImage logo, jones, stars[5];
+		Picture p0;
+		if (readRes(rm, "pic", 0, d) && drawPicture(d, p0) && p0.hasPalette) {
+			const int lx = 79, ly = 55, lw = 167, lh = 105;
+			logo.w = lw; logo.h = lh;
+			for (int y = 0; y < lh; y++) for (int x = 0; x < lw; x++) {
+				uint32_t c = argb(p0.palette, p0.visual[(size_t)(ly + y) * kScreenW + lx + x]);
+				int r = c >> 16 & 255, g = c >> 8 & 255, b = c & 255;
+				logo.argb.push_back(std::abs(r - 243) + std::abs(g - 195) + std::abs(b - 227) < 40 ? 0u : c);
+			}
+		}
+		View v;
+		if (readRes(rm, "view", 609, d) && parseView(d, v) && v.loops.size() > 2 && !v.loops[2].cels.empty() && v.loops[1].cels.size() >= 5) {
+			const Palette &pal = v.hasPalette ? v.palette : p0.palette;
+			auto cut = [&](const Cel &c, SkinImage &o) { o.w = c.w; o.h = c.h; for (uint8_t px : c.px) o.argb.push_back(px == c.clear ? 0u : argb(pal, px)); };
+			cut(v.loops[2].cels[0], jones);
+			for (int i = 0; i < 5; i++) cut(v.loops[1].cels[i], stars[i]);
+		}
+		if (logo.w && jones.w) fe.setGameOverArt(logo, jones, stars);
+	}
 	// The computer from Socket City's item list (view 708, loop 1, cel 8): background cut out, then Scale2x three times and a smooth resample so that
 	// the smooth scaling used on screen has clean edges to work with.
 	{

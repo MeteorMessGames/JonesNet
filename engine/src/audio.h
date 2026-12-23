@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -59,6 +60,7 @@ public:
 	// Selects a music device; falls back to the nearest implemented one. Returns the key actually used.
 	std::string selectMusic(const std::string &key);
 	const std::string &musicKey() const { return _musicKey; }
+	const ResourceManager &resources() const { return _rm; }
 	// Voices the original driver for the current music output reports (its function 0, CL): the game pauses the
 	// music under speech on a 1-voice device and swaps in simpler songs at start on 3 voices or fewer.
 	int polyphony() const;
@@ -76,7 +78,9 @@ public:
 	void dispose(int handle);
 	void play(int handle, int loop, int volume);
 	void stop(int handle);
-	void pause(int handle, bool on);
+	// counted: as the CD interpreter, each pause adds one and each resume takes one away (never below none); the
+	// sound plays again only when none are left. Otherwise (older replay rules, floppy) pause is on or off.
+	void pause(int handle, bool on, bool counted = false);
 	void setVolume(int handle, int vol);
 	void setLoop(int handle, int loop);
 	void fade(int handle, int target, int ticksPerStep, int step, bool stopAfter);
@@ -93,6 +97,7 @@ public:
 	// (advanceTo), never with the audio device's own timing, so the same inputs always give the game the same
 	// sound signals. The audio thread then only renders what the sequencers have already sent to the synth.
 	void setExternalClock(bool on);
+	bool speechActive() { std::lock_guard<std::mutex> lk(_mu); return _speechVmOn && !_speechHeld && !_speechPaused; }   // a spoken line playing now (game clock; not one only loaded ahead)
 	void resetClock() { std::lock_guard<std::mutex> lk(_mu); _vmTick = 0; _speechVmOn = false; }
 	// A fresh game (new or restored): forget every sound the previous one had, so stale handles and elapsed times can't leak in.
 	void reset();
@@ -136,13 +141,31 @@ public:
 	// the synth or speech moving on; on resume it fades back in where it stopped. Audio only: the game never sees it.
 	void hostPause(bool on);
 
+	// Online: while the game's own goal or statistics screen is looked at during another player's turn (then put back
+	// as it was), nothing the game does reaches the sounds or speech: `frozen`. Clicks on host buttons, and the game's
+	// button click in that look, come from `click`: sound 23 recorded once at start and mixed in on its own.
+	bool frozen = false;
+	void setClick(std::vector<int16_t> stereo) { std::lock_guard<std::mutex> lk(_mu); _click = std::move(stereo); _clickPos = _click.size(); }
+	void playClick() { std::lock_guard<std::mutex> lk(_mu); _clickPos = 0; }
+	bool hasClick() { std::lock_guard<std::mutex> lk(_mu); return !_click.empty(); }
+
 	// --- host side (audio thread or offline renderer) ---
 	void render(int16_t *stereo, int frames);
 
 private:
 	void renderNow(int16_t *stereo, int frames);
 	static constexpr int kPauseFade = 882;   // 20 ms at 44.1 kHz
+	static constexpr int kStallMs = 300;     // the game clock still this long: the music is held (see _stalled)
 	int _hostPause = 0, _fadeOut = 0, _fadeIn = 0;
+	std::vector<int16_t> _click;
+	size_t _clickPos = 0;
+	void mixClick(int16_t *stereo, int frames);
+	// The music is timed by the game's clock. When that clock stops (online: the turn being sent, the other player's
+	// next moves not here yet) the notes already sounding would hang on: the music is paused instead (faded out, its
+	// timeline held) until the clock moves again. Speech goes on.
+	std::chrono::steady_clock::time_point _lastAdvance{};
+	int _stallFadeOut = 0, _stallFadeIn = 0;
+	bool _stalled = false;
 	struct Playing;
 	void advance(Playing &p);
 	int effVol(const Playing &p) const;

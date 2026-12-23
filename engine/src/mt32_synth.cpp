@@ -122,14 +122,11 @@ public:
 		int c = route(ch);
 		if (c >= 0) send(0xb0 | c, cc, cc == 7 ? scaled(val) : val);
 	}
-	// mt32.drv sends each channel's volume times the master volume / 15 (the game's 12 makes 127 go out as 101); the
-	// module would clip at full volume with the master applied only in the mix.
+	// mt32.drv (SetMasterVolume, 1000:0395) sends the game's volume 0..15 as the module's master volume (SysEx
+	// 10 00 16) through its table at 1000:0158; channel volumes go out unchanged.
 	bool masterVolume(int v) override {
-		_master = v;
-		for (int c = 0; c < 16; c++) {
-			auto it = _state.find(_hw[c].owner);
-			if (_hw[c].owner >= 0 && it != _state.end()) send(0xb0 | c, 7, scaled(it->second.volume));
-		}
+		_master = std::max(0, std::min(15, v));
+		dataSet(_synth, 0x100016, &kMasterTable[_master], 1, true);
 		return true;
 	}
 	void noteOn(int ch, int key, int vel) override {
@@ -173,7 +170,8 @@ private:
 	struct Hw { int owner = -1; std::vector<int> claims; };   // global channel playing on this MIDI channel
 
 	int _hwProgram[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};   // patch each part has
-	int scaled(int vol) const { return vol * _master / 15; }
+	int scaled(int vol) const { return vol; }   // channel volume: as the game sent it (the master is the module's)
+	static constexpr uint8_t kMasterTable[16] = {0, 7, 13, 20, 27, 33, 40, 47, 53, 60, 67, 73, 80, 87, 93, 100};
 	int _master = 15;
 	int _queueFull = 0;
 	long long _frames = 0;   // frames rendered (the MIDI log's time stamps)
@@ -261,10 +259,8 @@ private:
 		dataSet(_synth, 0x200000, &d[0], 20);   // first message once loaded
 		static const uint8_t kAllParts[] = {0x16, 0x16, 0x16, 0x16, 0x16, 0x16};   // the driver's fixed message at 0078 (its last byte, 0x20, is the checksum, which dataSet adds)
 		dataSet(_synth, 0x52000a, kAllParts, sizeof kAllParts);
-		// Master volume: the driver sends its table entry for the game's volume; the mixer applies the game's volume
-		// to every output, so the module stays at the table's top entry.
-		static const uint8_t kFull = 100;
-		dataSet(_synth, 0x100016, &kFull, 1);
+		// Master volume: the driver's table entry for the game's volume (Init sends 12 -> 80; then the game's own).
+		dataSet(_synth, 0x100016, &kMasterTable[_master], 1);
 		// Read the first timbre's name back from the module, to show the upload landed.
 		char name[11] = {};
 		if (timbres > 0) _synth.readMemory(0x08 << 14, 10, (MT32Emu::Bit8u *)name);

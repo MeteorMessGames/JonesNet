@@ -306,6 +306,7 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 	// the style, mark the picture not yet shown; the next Animate shows it with the style. Older games show it at once.
 	vm.setKernel("DrawPic", [G, txt](Vm &v, int argc, Value *a) {
 		txt->items.clear();
+		G->textOverlay.clear();
 		if (v.compatRev < 2) { G->drawPic(a[0].off); G->present(); return Value(); }
 		if (argc > 1) G->showStyle = a[1].s();
 		G->drawPic(a[0].off);
@@ -371,7 +372,11 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 		if (argc > 8) p.back = a[8].s();
 		G->ports.push_back(p);
 		G->curPort = (int)G->ports.size() - 1;
-		if (p.back >= 0) fillBox(*G, p.frame, 1, p.back, 0, 0);
+		// type (a[5]) bit 0 = transparent: the window draws no background of its own (as the interpreter's window
+		// manager). The game's BubbleWindow draws its rounded corners and outline itself and then opens as type 129
+		// (user-drawn + transparent): filling the frame here painted a plain box over them.
+		int type = argc > 5 ? a[5].s() : 0;
+		if (p.back >= 0 && !(type & 1)) fillBox(*G, p.frame, 1, p.back, 0, 0);
 		return I(G->curPort);
 	});
 	vm.setKernel("DisposeWindow", [G](Vm &, int, Value *a) {
@@ -414,14 +419,23 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 		return Value();
 	});
 
-	vm.setKernel("Palette", [G](Vm &, int argc, Value *a) {
-		if (argc >= 3 && a[0].s() == 3) {   // palUNSET_FLAG start end: release those entries for views to take
+	vm.setKernel("Palette", [G](Vm &v, int argc, Value *a) {
+		if (argc >= 3 && a[0].s() == 3) {   // palUNSET_FLAG start end: release those entries for views to take (end not included, as the interpreter)
 			bool freed = false;
-			for (int i = std::max(0, (int)a[1].s()); i <= std::min(255, (int)a[2].s()); i++) { freed |= G->pal.used[i]; G->pal.used[i] = false; }
+			for (int i = std::max(0, (int)a[1].s()); i < std::min(256, (int)a[2].s()); i++) { freed |= G->pal.used[i]; G->pal.used[i] = false; }
 			if (freed) G->palGeneration++;   // views drawn from now on may claim the released entries
 			return Value();
 		}
 		if (argc && a[0].s() == 5 /* find color */ && argc >= 4) {
+			if (v.compatRev >= 6) {   // replay rules 6, as the interpreter: entries in use, |dr|+|dg|+|db|, the last of equal ones; none: 256
+				int best = 256, bd = 0xffff;
+				for (int i = 0; i < 256; i++) {
+					if (!G->pal.used[i]) continue;
+					const int d = std::abs(G->pal.r[i] - (a[1].s() & 0xff)) + std::abs(G->pal.g[i] - (a[2].s() & 0xff)) + std::abs(G->pal.b[i] - (a[3].s() & 0xff));
+					if (d <= bd) { bd = d; best = i; }
+				}
+				return I(best);
+			}
 			int best = 0, bd = 1 << 30;
 			for (int i = 0; i < 256; i++) {
 				int dr = G->pal.r[i] - a[1].s(), dg = G->pal.g[i] - a[2].s(), db = G->pal.b[i] - a[3].s();
@@ -483,15 +497,15 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 		else { s = v.readString(a[0]); i = 1; }
 		Port &p = G->ports[G->curPort];
 		int color = 0, back = -1, font = p.font, width = -1, align = 0;
-		bool save = false;
+		bool save = false, grey = false;
 		for (; i < argc; i++) {
 			switch (a[i].s()) {
 			case 100: p.penX = a[i + 1].s(); p.penY = a[i + 2].s(); i += 2; break;
 			case 101: align = a[++i].s(); break;
 			case 102: color = a[++i].s(); break;
 			case 103: back = a[++i].s(); break;
-			case 104: ++i; break;   // dsGRAY
-			case 105: font = a[++i].s(); break;
+			case 104: grey = a[++i].s() != 0; break;   // dsGRAY: the text dithered, as a disabled item
+			case 105: { const int f = a[++i].s(); if (G->font(f)) font = f; break; }   // a font that won't load: the port's stays
 			case 106: width = a[++i].s(); break;
 			case 107: save = true; break;   // dsSAVEPIXELS: the saved box is the result
 			case 108: if (i + 1 < argc) restoreBox(*G, a[i + 1].off); return Value();   // dsRESTOREPIXELS handle
@@ -509,7 +523,7 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 		std::vector<uint8_t> before;
 		if (!txt->cast.empty()) before = G->bg;
 		if (back != -1) fillBox(*G, portClip(*G, box), 1, back, 0, 0);
-		drawText(*G, s, box.l, box.t, w, align, font, color, -1);
+		drawText(*G, s, box.l, box.t, w, align, font, color, -1, grey);
 		if (!before.empty()) {
 			// Which animated objects does the text sit on?
 			int tl = x + p.ox, tt = y + p.oy, tb = y + p.oy + std::max(h, 1);
@@ -518,10 +532,16 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 				if (!v.objectAt(o)) continue;
 				int l = prop(v, o, "nsLeft"), t = prop(v, o, "nsTop"), r = prop(v, o, "nsRight"), b = prop(v, o, "nsBottom");
 				int vn = prop(v, o, "view");
-				if (vn < 310 || vn > 330) continue;   // only the notice cards (rent due, wages, ...): other text is drawn by windows that restore their own pixels
-				if (r > l && b > t && tl >= l && tl < r && tt >= t && tb <= b) it.over.push_back(o);
+				// only the notice cards (rent due, wages, ...) and the win scene's pedestal ("WINNER", view 609): other
+				// text is drawn by windows that restore their own pixels
+				if ((vn < 310 || vn > 330) && vn != 609) continue;
+				// starts on the card: the doctor's bill amount (y 135, font 4 is 9 high) runs one pixel past its bottom
+				const bool inside = tl >= l && tl < r && tt >= t && tt < b;
+				const bool onPedestal = vn == 609 && tl < r && tl + w > l && tt < b && tb > t;   // "WINNER" hangs below the pedestal's edge
+				if (r > l && b > t && (inside || onPedestal)) it.over.push_back(o);
 			}
 			if (!it.over.empty()) {
+				LOGI("card text: view %d \"%s\" at %d,%d", prop(v, it.over.front(), "view"), s.c_str(), x, y);
 				for (size_t k = 0; k < G->bg.size(); k++)
 					if (G->bg[k] != before[k]) { it.px.push_back({k, G->bg[k]}); G->bg[k] = before[k]; }   // on screen and in the overlay, not baked into the picture
 				txt->items.push_back(std::move(it));
@@ -534,7 +554,10 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 	// Rectangles shrink and grow by one pixel the way the interpreter's InsetRect calls do; erase = the port's back colour,
 	// frame = one-pixel lines in its pen colour, both clipped to the port. state: 1 enabled (else grey text), 8 selected
 	// (a second frame, or the edit cursor), 0x20 framed icon.
-	vm.setKernel("DrawControl", [G](Vm &v, int, Value *a) {
+	// The floppy interpreter (SCIV256 14f9:0391, run with the floppy scripts) draws icons a little differently: at the
+	// icon's priority, no 0x20 frame, and framed like the other controls when selected.
+	const bool floppyControls = vm.resources().layout() == "6/26";
+	vm.setKernel("DrawControl", [G, floppyControls](Vm &v, int, Value *a) {
 		Value o = a[0];
 		Port &p = G->ports[G->curPort];
 		const int type = prop(v, o, "type"), state = prop(v, o, "state");
@@ -578,24 +601,30 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 			}
 			return Value();
 		}
-		case 4:   // icon, framed when state 0x20
+		case 4: {   // icon, framed when state 0x20 (floppy: at its priority, and framed when selected, below)
+			int pri = -1;
+			if (floppyControls) { const int sel = v.selectorId("priority"); pri = sel >= 0 && v.respondsTo(o, (uint16_t)sel) ? prop(v, o, "priority") : 0; }
 			if (const View *vw = G->view(prop(v, o, "view"))) {
 				int l = prop(v, o, "loop"), c = prop(v, o, "cel");
 				if (l >= 0 && l < (int)vw->loops.size() && c >= 0 && c < (int)vw->loops[l].cels.size())
-					G->blitCel(vw->loops[l].cels[c], r.l, r.t, -1, false, true, prop(v, o, "view"));
+					G->blitCel(vw->loops[l].cels[c], r.l, r.t, pri, false, true, prop(v, o, "view"));
 			}
+			if (floppyControls) break;
 			if (state & 0x20) frame(r);
 			return Value();
+		}
 		case 6: case 7: {   // selector list (scidhv 162d:0a62): up/down arrows in font 0, x chars per line, y lines
 			erase(r);
 			inset(r, -1, -1); frame(r);
+			const Rect grown = r;   // selected (type 7): the interpreter frames this, the list's own outline
 			textBox("\x18", r, 1, 0);
 			textBox("\x19", Rect{r.l, r.b - 10, r.r, r.b}, 1, 0);
 			inset(r, 0, 10); frame(r);
 			inset(r, 1, 1);
 			const Font *f = G->font(font);
 			const int lh = f ? f->height : 0, cols = prop(v, o, "x"), rows = prop(v, o, "y");
-			Value str = v.send(o, "text");
+			Value str = v.send(o, "topString");   // the first line shown (scrolling moves it), not the start of the text
+			if (str.isZero()) str = v.send(o, "text");
 			const Value cursor = v.send(o, "cursor");
 			Rect ln{r.l, r.t, r.r, r.t + lh};
 			for (int i = 0; i < rows; i++) {
@@ -610,7 +639,8 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 				}
 				ln.t += lh; ln.b += lh;
 			}
-			break;
+			if ((state & 8) && type == 7) frame(grown);
+			return Value();
 		}
 		default: return Value();
 		}
@@ -1058,9 +1088,11 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 			if (!vw) continue;
 			int lp = prop(v, c.obj, "loop"), cl = prop(v, c.obj, "cel");
 			if (lp < 0 || lp >= (int)vw->loops.size()) continue;
-			bool mirror = false;
+			// A mirrored loop's table entry already points at the cels it shows (shared with the loop it mirrors): draw
+			// them flipped. The byte after the cel count is not a loop number (as in ScummVM); Wild Willy's hold-up and
+			// run (view 340 loops 3, 7) and the win scene's leaps and streamers (609 loops 3, 5) have 0 there.
 			const Loop *L = &vw->loops[lp];
-			if (L->mirror && L->altLoop >= 0 && L->altLoop < (int)vw->loops.size()) { L = &vw->loops[L->altLoop]; mirror = true; }
+			const bool mirror = L->mirror;
 			if (L->cels.empty()) continue;
 			if (cl >= (int)L->cels.size()) cl = (int)L->cels.size() - 1;
 			if (cl < 0) cl = 0;
@@ -1078,12 +1110,13 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 		}
 		// Put Displayed text back on top of the objects it was drawn over; drop it once they are gone.
 		txt->cast = objs;
+		G->textOverlay.clear();
 		for (size_t i = 0; i < txt->items.size();) {
 			TextOver &it = txt->items[i];
 			bool alive = false;
 			for (Value o : it.over) if (std::find_if(objs.begin(), objs.end(), [&](const Value &q) { return q.seg == o.seg && q.off == o.off; }) != objs.end() && v.objectAt(o)) alive = true;
 			if (!alive) { txt->items.erase(txt->items.begin() + i); continue; }
-			for (const TextPix &tp : it.px) G->screen[tp.off] = tp.color;
+			for (const TextPix &tp : it.px) { G->screen[tp.off] = tp.color; G->textOverlay.push_back({tp.off, tp.color}); }
 			i++;
 		}
 		for (Value o : objs)

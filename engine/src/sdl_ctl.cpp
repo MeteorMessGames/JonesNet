@@ -6,6 +6,7 @@
 //   click X Y [r|m]   press and release (r = right button, m = middle)    down X Y / up X Y / move X Y
 //   key NAME          SDL key name, optionally ctrl+ / shift+ (Return, Escape, Up, F2, Tab, ctrl+s, a ...)
 //   text STRING       typed text (prompts: names, chat)
+//   wheel N           mouse wheel N notches (positive = away from you, as scrolling up)
 //   pad BUTTON        press and release a gamepad button (a b x y start back dpup dpdown dpleft dpright)
 //   pad hold BUTTON / pad release BUTTON / pad axis leftx|lefty VALUE (-32768..32767)
 //   menu              the open host menu: title and rows ("> " = selected, [n] = can be chosen)
@@ -14,6 +15,9 @@
 //   shot FILE.png     the window as it was last presented
 //   quit              close the program as the window's close button does
 #include "sdl_frontend.h"
+extern "C" {
+#include "crt/crt_filter.h"
+}
 #include "log.h"
 #include "../tools/pngwrite.h"
 #include <SDL.h>
@@ -95,6 +99,29 @@ std::string SdlFrontend::ctlRun(const std::string &line) {
 		else if (cmd == "up") mouse(2, x, y, mods);
 		else { mouse(1, x, y, mods); mouse(2, x, y, mods); }
 		o << cmd << " " << x << "," << y;
+	} else if (cmd == "sdl") {   // real mouse events through the window (host buttons, the look during another player's turn)
+		std::string what, b; int x = -1, y = -1;
+		in >> what >> x >> y >> b;
+		if (x < 0 || y < 0 || (what != "down" && what != "up" && what != "click" && what != "move")) return "error: sdl down|up|click|move X Y [l|m|r]";
+		int dw = 0, dh = 0, x0, y0, w, h;
+		SDL_GetRendererOutputSize(_ren, &dw, &dh);
+		crt_fit_rect(dw, dh, kScreenW, kScreenH, &x0, &y0, &w, &h);
+		const int wx = x0 + (int)((x + 0.5f) * w / kScreenW), wy = y0 + (int)((y + 0.5f) * h / kScreenH);
+		const Uint8 btn = b == "r" ? SDL_BUTTON_RIGHT : b == "m" ? SDL_BUTTON_MIDDLE : SDL_BUTTON_LEFT;
+		const Uint32 wid = _win ? SDL_GetWindowID(_win) : 0;
+		SDL_Event ev{};
+		ev.type = SDL_MOUSEMOTION; ev.motion.windowID = wid; ev.motion.x = wx; ev.motion.y = wy;
+		SDL_PushEvent(&ev);
+		auto button = [&](bool down) {
+			SDL_Event e{};
+			e.type = down ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+			e.button.windowID = wid; e.button.button = btn; e.button.state = down ? SDL_PRESSED : SDL_RELEASED; e.button.clicks = 1;
+			e.button.x = wx; e.button.y = wy;
+			SDL_PushEvent(&e);
+		};
+		if (what == "down" || what == "click") button(true);
+		if (what == "up" || what == "click") button(false);
+		o << "sdl " << what << " " << x << "," << y;
 	} else if (cmd == "key") {
 		std::string name;
 		std::getline(in >> std::ws, name);
@@ -131,6 +158,16 @@ std::string SdlFrontend::ctlRun(const std::string &line) {
 			i += n;
 		}
 		o << "text " << t.size() << " bytes";
+	} else if (cmd == "wheel") {
+		int n = 0;
+		in >> n;
+		SDL_Event ev{};
+		ev.type = SDL_MOUSEWHEEL;
+		ev.wheel.windowID = _win ? SDL_GetWindowID(_win) : 0;
+		ev.wheel.y = n;
+		ev.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
+		SDL_PushEvent(&ev);
+		o << "wheel " << n;
 	} else if (cmd == "pad") {
 #if SDL_VERSION_ATLEAST(2, 24, 0)
 		if (!_ctlJoy) {
@@ -185,6 +222,11 @@ std::string SdlFrontend::ctlRun(const std::string &line) {
 		std::string path;
 		std::getline(in >> std::ws, path);
 		int w = 0, h = 0;
+		// the window as shown (a host screen with CRT on draws into its own picture first)
+		SDL_Texture *tgt = _ren ? SDL_GetRenderTarget(_ren) : nullptr;
+		int lw = 0, lh = 0;
+		if (tgt) { SDL_RenderGetLogicalSize(_ren, &lw, &lh); SDL_SetRenderTarget(_ren, nullptr); SDL_RenderSetLogicalSize(_ren, 0, 0); }
+		struct Back { SDL_Renderer *r; SDL_Texture *t; int w, h; ~Back() { if (t) { SDL_RenderSetLogicalSize(r, w, h); SDL_SetRenderTarget(r, t); } } } back{_ren, tgt, lw, lh};
 		if (!_ren || SDL_GetRendererOutputSize(_ren, &w, &h) != 0 || w <= 0) return "error: no picture";
 		std::vector<uint8_t> px((size_t)w * h * 4);
 		if (SDL_RenderReadPixels(_ren, nullptr, SDL_PIXELFORMAT_ABGR8888, px.data(), w * 4) != 0) return std::string("error: ") + SDL_GetError();

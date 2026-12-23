@@ -7,6 +7,7 @@
 #include <ctime>
 #include <cstring>
 #include <exception>
+#include <thread>
 #ifdef __GLIBC__
 #include <execinfo.h>
 #endif
@@ -56,7 +57,9 @@ void onTerminate() {
 }
 } // namespace
 
+static std::atomic<std::thread::id> gMainThread{};
 void open(const std::string &path) {
+	gMainThread = std::this_thread::get_id();
 	gPath = path;
 	std::string prev = path;
 	size_t dot = prev.rfind(".log");
@@ -86,6 +89,22 @@ void setContext(const std::string &what) {
 	snprintf(gCtxBuf, sizeof gCtxBuf, "%s", what.c_str());
 }
 std::string context() { return gCtxBuf; }
+static char gStepBuf[160];
+static std::atomic<bool> gStepOn{false};
+static std::atomic<long long> gStepSince{0};
+void step(const char *what) {   // only the thread that opened the log (the game's) is recorded: a stall is that thread's
+	if (std::this_thread::get_id() != gMainThread.load()) return;
+	if (!what) { gStepOn = false; return; }
+	snprintf(gStepBuf, sizeof gStepBuf, "%s", what);
+	gStepSince = (long long)time(nullptr);
+	gStepOn = true;
+}
+std::string stepNow() {
+	if (!gStepOn) return "the game's own code";
+	char b[220];
+	snprintf(b, sizeof b, "%s (for %llds)", gStepBuf, (long long)time(nullptr) - gStepSince.load());
+	return b;
+}
 void beat() { gBeats++; }
 unsigned long long beats() { return gBeats.load(); }
 

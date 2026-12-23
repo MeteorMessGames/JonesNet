@@ -17,12 +17,17 @@ void registerSoundKernels(Vm &vm, SoundSystem &snd) {
 	static const int kFloppyOps[15] = {0, 1, 2, 3, 20, 6, 7, 8, 9, 10, 11, 17, 18, 19, 12};
 	const bool floppyOps = vm.resources().layout() == "6/26";
 
-	vm.setKernel("DoSound", [S, prop, setp, floppyOps](Vm &v, int argc, Value *a) -> Value {
+	auto cdStop = [floppyOps](Vm &v) { return !floppyOps && v.compatRev >= 6; };   // replay rules 6: the CD interpreter's stop and pause
+	vm.setKernel("DoSound", [S, prop, setp, floppyOps, cdStop](Vm &v, int argc, Value *a) -> Value {
 		if (argc < 1) return Value();
 		int op = a[0].s();
 		if (floppyOps) op = op >= 0 && op < 15 ? kFloppyOps[op] : -1;
 		Value o = argc > 1 ? a[1] : Value();
 		auto handleOf = [&](Value obj) { return obj.isInt() ? 0 : prop(v, obj, "nodePtr"); };
+		if (S->frozen) {   // a look that leaves no trace (see SoundSystem::frozen): only the button click is heard
+			if (op == 8 && !o.isInt() && prop(v, o, "number") == 23) S->playClick();
+			return op == 0 ? I(S->masterVolume()) : op == 3 ? I(S->polyphony()) : op == 4 ? I(1) : op == 19 ? I(S->reverb()) : Value();
+		}
 		switch (op) {
 		case 0:   // master volume
 			if (argc > 1) S->masterVolume(a[1].s());
@@ -41,15 +46,24 @@ void registerSoundKernels(Vm &vm, SoundSystem &snd) {
 			setp(v, o, "handle", h);
 			return Value();
 		}
-		case 7: S->dispose(handleOf(o)); setp(v, o, "nodePtr", 0); return Value();
+		case 7:
+			S->dispose(handleOf(o));
+			if (cdStop(v)) { setp(v, o, "handle", 0); setp(v, o, "signal", -1); }   // the CD interpreter stops it first (see case 9)
+			setp(v, o, "nodePtr", 0);
+			return Value();
 		case 8: {               // play
 			int h = handleOf(o);
 			int vol = prop(v, o, "vol");
 			S->play(h, prop(v, o, "loop"), vol > 0 ? vol : 127);
 			return Value();
 		}
-		case 9: S->stop(handleOf(o)); return Value();
-		case 10: S->pause(o.isInt() ? 0 : handleOf(o), argc > 2 && a[2].s() != 0); return Value();
+		case 9:
+			S->stop(handleOf(o));
+			// The CD interpreter's stop ends the sound for the scripts: handle 0 and signal -1, so Sound's check cues the
+			// client as when a song ends (the floppy's does not).
+			if (cdStop(v) && !o.isInt()) { setp(v, o, "handle", 0); setp(v, o, "signal", -1); }
+			return Value();
+		case 10: S->pause(o.isInt() ? 0 : handleOf(o), argc > 2 && a[2].s() != 0, cdStop(v)); return Value();
 		case 11: S->fade(handleOf(o), argc > 2 ? a[2].s() : 0, argc > 3 ? a[3].s() : 25, argc > 4 ? a[4].s() : 10, argc > 5 && a[5].s() != 0); return Value();
 		case 12: return Value();   // set hold
 		case 14: S->setVolume(handleOf(o), argc > 2 ? a[2].s() : 127); return Value();
@@ -77,7 +91,7 @@ void registerSoundKernels(Vm &vm, SoundSystem &snd) {
 
 	// Digital speech (audio001.002) and lip-sync cues (sync resources).
 	vm.setKernel("DoAudio", [S](Vm &v, int argc, Value *a) -> Value {
-		if (argc < 1) return Value();
+		if (argc < 1 || S->frozen) return Value();
 		switch (a[0].s()) {
 		case 1: case 2: {   // preload / play
 			if (argc < 2) return I(0);
@@ -100,7 +114,7 @@ void registerSoundKernels(Vm &vm, SoundSystem &snd) {
 	struct SyncState { std::vector<uint8_t> data; size_t off = 0; bool on = false; };
 	auto sync = std::make_shared<SyncState>();
 	vm.setKernel("DoSync", [sync, &vm, setp, S](Vm &v, int argc, Value *a) -> Value {
-		if (argc < 1) return Value();
+		if (argc < 1 || S->frozen) return Value();
 		switch (a[0].s()) {
 		case 0: {   // start(obj, number)
 			sync->on = false; sync->off = 0;

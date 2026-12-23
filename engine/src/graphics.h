@@ -63,6 +63,9 @@ public:
 	struct DrawnCel { uint32_t key; int view, loop, cel, left, top, pri; bool mirror; };
 	bool smooth = false;
 	std::vector<DrawnCel> frameCur, framePrev;
+	// Displayed text kept on top of the objects it was drawn over (Animate puts it back each frame); the eased frames
+	// between game frames are rebuilt from bg and the objects, so they draw it again from here (screen offset, colour).
+	std::vector<std::pair<size_t, uint8_t>> textOverlay;
 	bool framesValid = false;
 	void renderEased(float t);
 	bool keepFrames = false;   // set while presenting our own interpolated frames
@@ -99,6 +102,9 @@ public:
 	void drawBubble(uint8_t *frame, const CaptionInfo &c);
 	void drawTextInto(uint8_t *frame, const std::string &s, int x, int y, int color, int fontNo);
 	std::function<void(uint8_t *frame)> overlay;       // drawn over each presented frame (never over the game's own screen buffer)
+	std::function<void(uint8_t *frame)> hostButtons;   // the host's own buttons on a game screen (online: DETAILS beside the goal meter's DONE)
+	// A view cel in system palette indices (-1 = transparent), as it would be drawn now; false if missing.
+	bool celPixels(int viewNo, int loop, int cel, std::vector<int> &px, int &w, int &h);
 	std::function<void(class Vm &)> frameHook;         // called from GetEvent and Wait, inside the VM, to refresh what overlay will draw
 	std::function<std::string(int player)> playerLabel; // name shown for player 1..4 (host sets it; default "PLAYER n")
 	int zeroWaits = 0;                                  // counts zero-length waits (every third advances the clock); saved so replays match
@@ -146,6 +152,27 @@ public:
 	InputEvent pending; bool hasPending = false;
 	int ticks = 0, lastWait = 0;   // virtual 60 Hz clock; the host paces it against real time
 
+	// Everything the game can change on screen and in its clock, for a look that must leave no trace (online: the
+	// game's own goal or statistics screen opened during another player's turn, then put back exactly as it was).
+	struct Snap {
+		std::vector<uint8_t> screen, bg, bgPri, bgCtl, pri, cursor, shown;
+		Palette pal, shownPal;
+		bool picNotValid = true, transitionPending = false, cursorVisible = true, hasPending = false, framesValid = false;
+		int curPic = -1, curPort = 0, nextSaved = 1, showStyle = 0, pendingPolls = 0, palGeneration = 1;
+		int cursorX = 0, cursorY = 0, cursorNum = -1, cursorHotX = 0, cursorHotY = 0, ticks = 0, lastWait = 0, zeroWaits = 0;
+		int priBands[15] = {};
+		long long timeBase = 0;
+		std::vector<Port> ports;
+		std::map<int, Saved> saved;
+		InputEvent pending;
+		std::vector<DrawnCel> frameCur, framePrev;
+		std::vector<std::pair<size_t, uint8_t>> textOverlay;
+		std::map<int, int> merged;
+		std::map<int, std::vector<uint8_t>> remap;
+		std::string captionShown;
+	};
+	Snap snap() const;
+	void restore(const Snap &s);
 	void blitCel(const Cel &c, int x, int y, int priority, bool mirror, bool toBg, int viewNo = -1);
 	int priorityForY(int y) const;
 
