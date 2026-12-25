@@ -54,7 +54,8 @@ void registerSoundKernels(Vm &vm, SoundSystem &snd) {
 		case 8: {               // play
 			int h = handleOf(o);
 			int vol = prop(v, o, "vol");
-			S->play(h, prop(v, o, "loop"), vol > 0 ? vol : 127);
+			// the priority is read again at play (1e9e:06bc); a second argument of 1 is Sound's playBed
+			S->play(h, prop(v, o, "loop"), vol > 0 ? vol : 127, prop(v, o, "priority"), argc > 2 && a[2].s() != 0);
 			return Value();
 		}
 		case 9:
@@ -67,7 +68,7 @@ void registerSoundKernels(Vm &vm, SoundSystem &snd) {
 		case 11: S->fade(handleOf(o), argc > 2 ? a[2].s() : 0, argc > 3 ? a[3].s() : 25, argc > 4 ? a[4].s() : 10, argc > 5 && a[5].s() != 0); return Value();
 		case 12: return Value();   // set hold
 		case 14: S->setVolume(handleOf(o), argc > 2 ? a[2].s() : 127); return Value();
-		case 15: return Value();   // priority
+		case 15: if (argc > 2) S->setPriority(handleOf(o), a[2].s()); return Value();   // priority
 		case 16: S->setLoop(handleOf(o), argc > 2 ? a[2].s() : 1); return Value();
 		case 17: {                 // update cues
 			int sig, inc, mi, se, fr;

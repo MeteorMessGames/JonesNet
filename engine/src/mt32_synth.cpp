@@ -108,7 +108,7 @@ public:
 		send(0xb0 | c, 10, pan);
 	}
 	void control(int ch, int cc, int val) override {
-		if (cc == 75) { claim(ch, val); return; }
+		if (cc == 75) { if (!_mapped) claim(ch, val); return; }
 		State &st = _state[ch];
 		// mt32.drv passes on modulation, volume, pan, hold and all-notes-off, and nothing else.
 		switch (cc) {
@@ -143,10 +143,13 @@ public:
 		if (c >= 0) send(0xe0 | c, v & 127, v >> 7 & 127);
 	}
 	void silence(int ch) override {
-		Hw &h = _hw[ch & 15];
+		const int c = devOf(ch);
+		if (c < 0) return;
+		Hw &h = _hw[c];
 		if (h.owner != ch) return;
-		send(0xb0 | (ch & 15), 64, 0);
-		send(0xb0 | (ch & 15), 123, 0);
+		send(0xb0 | c, 64, 0);
+		send(0xb0 | c, 123, 0);
+		if (_mapped) { h.owner = -1; return; }
 		if (std::find(h.claims.begin(), h.claims.end(), ch) == h.claims.end()) h.owner = -1;
 	}
 	void render(int16_t *out, int frames) override {
@@ -168,6 +171,8 @@ public:
 private:
 	struct State { int program = -1, volume = 100, pan = 64, mod = 0, hold = 0, bend = 0x2000; };
 	struct Hw { int owner = -1; std::vector<int> claims; };   // global channel playing on this MIDI channel
+	bool _mapped = false;          // the channel map is in use (routeChannel called): _dev says where each channel plays
+	std::map<int, int> _dev;
 
 	int _hwProgram[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};   // patch each part has
 	int scaled(int vol) const { return vol; }   // channel volume: as the game sent it (the master is the module's)
@@ -189,7 +194,32 @@ private:
 
 	// The module has 16 MIDI channels; a sound's channel N plays on channel N. A channel the interpreter gave voices to
 	// (controller 75) belongs to the newest sound that asked for it; one no sound asked for goes to whichever plays first.
+	// With the interpreter's channel map (SoundSystem::mapChannels), a sound channel plays on the device channel the
+	// map gave it; one changing device channel has its notes stopped on the old one and its settings sent on the new.
+	void routeChannel(int ch, int dev) override {
+		_mapped = true;
+		auto it = _dev.find(ch);
+		const int old = it == _dev.end() ? -1 : it->second;
+		if (old == dev) return;
+		if (old >= 0 && _hw[old].owner == ch) { send(0xb0 | old, 64, 0); send(0xb0 | old, 123, 0); _hw[old].owner = -1; }
+		_dev[ch] = dev;
+		if (dev < 0) return;
+		Hw &h = _hw[dev];
+		if (h.owner >= 0 && h.owner != ch) { send(0xb0 | dev, 64, 0); send(0xb0 | dev, 123, 0); }
+		takeOver(ch);
+	}
+	int devOf(int ch) const {
+		if (!_mapped) return ch & 15;
+		auto it = _dev.find(ch);
+		return it == _dev.end() ? -1 : it->second;
+	}
 	int route(int ch) {
+		if (_mapped) {
+			const int c = devOf(ch);
+			if (c < 0) return -1;
+			if (_hw[c].owner < 0) takeOver(ch);   // shared (a don't-map or playBed channel on its own number): as sent
+			return c;
+		}
 		Hw &h = _hw[ch & 15];
 		if (h.owner == ch) return ch & 15;
 		if (h.owner < 0 && h.claims.empty()) { takeOver(ch); return ch & 15; }
@@ -208,9 +238,10 @@ private:
 	}
 	// A channel changing hands gets the new sound's settings, as the interpreter restores them.
 	void takeOver(int ch) {
-		Hw &h = _hw[ch & 15];
+		const int c = devOf(ch);
+		if (c < 0) return;
+		Hw &h = _hw[c];
 		h.owner = ch;
-		int c = ch & 15;
 		auto it = _state.find(ch);
 		if (it == _state.end()) return;
 		const State &st = it->second;

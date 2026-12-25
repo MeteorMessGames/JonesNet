@@ -37,7 +37,8 @@ const uint16_t kSnDivisor[297] = {
 	16, 16, 15, 15, 15, 15, 15, 14, 14};
 
 // std.drv pitch table (CD revision): one entry per quarter semitone from note 24 (C1) to note 119; the timer
-// divisor is 1331000 / entry. The floppy revision has the same values but stops at note 117.
+// divisor is 1331000 / entry. The floppy revision's table is this one 8 entries (two semitones) lower, so its music
+// plays two semitones flat (SpeakerSynth copies that for the floppy release's music).
 const uint16_t kSpeakerPitch[381] = {
 	37, 37, 38, 38, 39, 39, 40, 41, 41, 42, 42, 43, 44, 44, 45, 46,
 	46, 47, 48, 48, 49, 50, 50, 51, 52, 53, 53, 54, 55, 56, 57, 57,

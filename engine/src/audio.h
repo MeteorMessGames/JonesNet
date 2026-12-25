@@ -25,6 +25,9 @@ public:
 	virtual void noteOff(int ch, int key) = 0;
 	virtual void pitchBend(int ch, int value14) = 0;
 	virtual void silence(int ch) = 0;                   // all notes off immediately
+	// The interpreter's channel map, for outputs where the channel number matters (MT-32: channel 9 is the rhythm
+	// part): the sound channel ch plays on device channel dev, or nowhere if dev < 0. Not called for other outputs.
+	virtual void routeChannel(int /*ch*/, int /*dev*/) {}
 	virtual void render(int16_t *stereo, int frames) = 0;   // mixes into the buffer
 	virtual void tick() {}                              // the driver's 60 Hz service call, on the sequencer's clock
 	// Hardware voices this output shares out per channel with controller 75 (0 = it does not need them).
@@ -76,7 +79,10 @@ public:
 	// --- playback (called from the VM thread) ---
 	int init(int soundNumber, bool effect = false);   // returns a handle (> 0) or 0; effect = a sound effect rather than music
 	void dispose(int handle);
-	void play(int handle, int loop, int volume);
+	// priority: the Sound object's priority (the play list runs highest first); bed: started with playBed (every
+	// channel keeps its own number on the device).
+	void play(int handle, int loop, int volume, int priority = 0, bool bed = false);
+	void setPriority(int handle, int priority);
 	void stop(int handle);
 	// counted: as the CD interpreter, each pause adds one and each resume takes one away (never below none); the
 	// sound plays again only when none are left. Otherwise (older replay rules, floppy) pause is on or off.
@@ -176,8 +182,15 @@ private:
 	void dispatch(Playing &p, const MidiEvent &e);
 	void buildSongFor(Playing &p);
 	void assignVoices();
+	// The interpreter's channel mapping (scidhv 2097:0a15): every playing sound shares one set of 16 device channels
+	// and the driver's voices. Every output but GM (no driver in the original); the MT-32 only with its ROMs, and there
+	// the device channel numbers matter too: a moved channel-9 part plays on a melodic part with the game's own timbres.
+	bool usesChannelMap() const;
+	void mapChannels();
 	void tickAll();
 	std::map<int, int> _voicesSent;   // synth channel -> voices last given with controller 75
+	uint32_t _prevOwner[16] = {0};    // the last channel map: device channel -> sound (its play serial) and channel
+	int _prevChannel[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 	bool _voicesDirty = false;
 	uint32_t _playSerial = 0;
 	std::shared_ptr<SoundRes> load(int number);

@@ -216,7 +216,7 @@ static std::string nextDevice(SoundSystem &snd, DeviceKind kind, const std::stri
 // Names short enough for the settings row (the long ones are in SoundSystem's device list).
 static std::string deviceName(SoundSystem &snd, const std::string &key) {
 	static const std::map<std::string, std::string> shortName = {
-		{"sb", "AdLib / Sound Blaster"}, {"mt32", "Roland MT-32"}, {"gm", "General MIDI"}, {"cms", "Game Blaster (CMS)"},
+		{"sb", "AdLib / Sound Blaster"}, {"pas", "Pro Audio Spectrum"}, {"mt32", "Roland MT-32"}, {"gm", "General MIDI"}, {"cms", "Game Blaster (CMS)"},
 		{"tandy", "Tandy 3-voice"}, {"ps1", "IBM PS/1"}, {"speaker", "PC speaker"}, {"dac-sb", "Sound Blaster DAC"},
 		{"dac-tandy", "Tandy / PS/1 DAC"}, {"dac-disney", "Disney Sound Source"}, {"cdaudio", "CD audio tracks"}};
 	auto it = shortName.find(key);

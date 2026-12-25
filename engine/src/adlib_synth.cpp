@@ -20,19 +20,19 @@ const uint8_t kOpOffset[9][2] = {{0, 3}, {1, 4}, {2, 5}, {8, 11}, {9, 12}, {10, 
 
 class SierraAdlibSynth : public Synth {
 public:
-	SierraAdlibSynth(const std::vector<uint8_t> &bank, bool cd) : _cd(cd) {
+	SierraAdlibSynth(const std::vector<uint8_t> &bank, bool cd, bool stereo) : _cd(cd), _stereo(stereo) {
 		size_t n = std::min<size_t>(bank.size() / 28, 96);
 		_bank.assign(bank.begin(), bank.begin() + n * 28);
 		_count = (int)n;
-		_opl.write(0x01, 0x00);
-		_opl.write(0xbd, 0x00);   // melodic mode, no AM/vibrato depth
-		_opl.write(0x08, 0x00);
+		w(0x01, 0x00);
+		w(0xbd, 0x00);   // melodic mode, no AM/vibrato depth
+		w(0x08, 0x00);
 		for (int v = 0; v < 9; v++) {
-			_opl.write(0xa0 + v, 0); _opl.write(0xb0 + v, 0);
-			for (int o = 0; o < 2; o++) _opl.write(0x40 + kOpOffset[v][o], 63);
+			w(0xa0 + v, 0); w(0xb0 + v, 0);
+			for (int o = 0; o < 2; o++) w(0x40 + kOpOffset[v][o], 63);
 		}
-		for (int o = 0; o < 22; o++) if ((o & 7) < 6) _opl.write(0xe0 + o, 0);
-		_opl.write(0x01, 0x20);   // waveform select on
+		for (int o = 0; o < 22; o++) if ((o & 7) < 6) w(0xe0 + o, 0);
+		w(0x01, 0x20);   // waveform select on
 	}
 
 	int hardwareVoices() const override { return 9; }
@@ -46,7 +46,10 @@ public:
 			c.vol = val >> 1;
 			for (int v = 0; v < 9; v++) if (_v[v].ch == ch && _v[v].note != kNone) update(v, _v[v].note, true);
 			break;
-		case 10: c.pan = val; break;   // stored; OPL2 is mono
+		case 10:   // stored (one OPL2 is mono); Pro Audio's two chips: the sounding voices take the new split
+			c.pan = val;
+			if (_stereo) for (int v = 0; v < 9; v++) if (_v[v].ch == ch && _v[v].note != kNone) update(v, _v[v].note, true);
+			break;
 		case 64:
 			c.sustain = val;
 			// ADL.DRV (floppy, 1000:17f1) lets go of every channel's held notes
@@ -93,6 +96,13 @@ public:
 	// refreshed. At 0 the level still rounds to a faint note, as on the card.
 	bool masterVolume(int v) override {
 		_master = std::max(0, std::min(15, v));
+		if (_stereo) {   // proaudio.drv also sets the card's FM mixer inputs (1 and 8) from its table at 06b1, through
+			// Media Vision's mixer code inside the driver: 0..100 -> 0..31 -> 13 steps -> a 6-bit gain code (sent LSB
+			// first; read MSB first the codes rise 0, 1, 2, 4, 8, 16, 18 ... 61, taken here as gain / 63)
+			static const int kMix[16] = {0, 7, 13, 20, 27, 33, 40, 47, 53, 60, 67, 73, 80, 87, 93, 100};
+			static const int kGain[13] = {0, 1, 2, 4, 8, 16, 18, 21, 26, 32, 37, 46, 61};
+			_mixGain = kGain[(kMix[_master] * 31 / 100) * 10 / 25] / 61.0;   // 1.0 at the top volume
+		}
 		for (int k = 0; k < 9; k++) if (_v[k].note != kNone) update(k, _v[k].note, true);
 		return true;
 	}
@@ -103,15 +113,23 @@ public:
 		const double step = Opl2::kRate / kSampleRate;
 		int need = (int)std::floor(_pos + frames * step);
 		_buf.resize(std::max(need, 1));
-		if (need > 0) _opl.generate(_buf.data(), need);
+		_bufB.resize(std::max(need, 1));
+		if (need > 0) { _opl.generate(_buf.data(), need); if (_stereo) _oplB.generate(_bufB.data(), need); }
 		int used = 0;
 		for (int i = 0; i < frames; i++) {
 			_pos += step;
-			while (_pos >= 1.0) { _s0 = _s1; _s1 = used < need ? _buf[used++] : _s1; _pos -= 1.0; }
-			float s = (float)(_s0 + (_s1 - _s0) * _pos);
-			int v = (int)(s * 5200.0f);
-			out[2 * i] = (int16_t)std::max(-32768, std::min(32767, out[2 * i] + v));
-			out[2 * i + 1] = (int16_t)std::max(-32768, std::min(32767, out[2 * i + 1] + v));
+			while (_pos >= 1.0) {
+				_s0 = _s1; _t0 = _t1;
+				if (used < need) { _s1 = _buf[used]; _t1 = _stereo ? _bufB[used] : _s1; used++; }
+				_pos -= 1.0;
+			}
+			// Pro Audio: each chip gets about half of a centred note, so its output is raised 6.8 dB to sound as loud
+			// as one AdLib chip at the top volume (the card's own output level is not known)
+			const double g = _stereo ? 11400.0 * _mixGain : 5200.0;
+			const int l = (int)((_s0 + (_s1 - _s0) * _pos) * g);
+			const int r = (int)((_t0 + (_t1 - _t0) * _pos) * g);
+			out[2 * i] = (int16_t)std::max(-32768, std::min(32767, out[2 * i] + l));
+			out[2 * i + 1] = (int16_t)std::max(-32768, std::min(32767, out[2 * i + 1] + r));
 		}
 	}
 
@@ -127,16 +145,18 @@ private:
 		int kslC = 0, tlC = 63, kslM = 0, tlM = 63;
 	};
 	bool _cd;
+	bool _stereo;   // Pro Audio Spectrum: chip A (left) and chip B (right), as proaudio.drv drives them
 	std::vector<uint8_t> _bank;
 	int _count = 0;
 	std::vector<Chan> _ch;
 	Voice _v[9];
 	int _master = 15;
 	bool _enabled = true;
-	Opl2 _opl;
-	std::vector<float> _buf;
+	Opl2 _opl, _oplB;
+	std::vector<float> _buf, _bufB;
 	double _pos = 0;
-	float _s0 = 0, _s1 = 0;
+	float _s0 = 0, _s1 = 0, _t0 = 0, _t1 = 0;
+	double _mixGain = 1.0;   // Pro Audio's FM mixer level (1.0 elsewhere)
 
 	Chan &chan(int ch) { if ((int)_ch.size() <= ch) _ch.resize(ch + 1); return _ch[ch]; }
 
@@ -188,12 +208,12 @@ private:
 		for (int k = 0; k < 2; k++) {
 			const uint8_t *d = p + k * 13;
 			int r = kOpOffset[v][k];
-			_opl.write(0x40 + r, ((d[0] & 3) << 6) | (d[8] & 63));
-			if (k == 0) _opl.write(0xc0 + v, ((d[2] & 7) << 1) | (d[12] == 0 ? 1 : 0));
-			_opl.write(0x60 + r, ((d[3] & 15) << 4) | (d[6] & 15));
-			_opl.write(0x80 + r, ((d[4] & 15) << 4) | (d[7] & 15));
-			_opl.write(0x20 + r, (d[9] ? 0x80 : 0) | (d[10] ? 0x40 : 0) | (d[5] ? 0x20 : 0) | (d[11] ? 0x10 : 0) | (d[1] & 15));
-			_opl.write(0xe0 + r, p[26 + k] & 3);
+			w(0x40 + r, ((d[0] & 3) << 6) | (d[8] & 63));
+			if (k == 0) w(0xc0 + v, ((d[2] & 7) << 1) | (d[12] == 0 ? 1 : 0));
+			w(0x60 + r, ((d[3] & 15) << 4) | (d[6] & 15));
+			w(0x80 + r, ((d[4] & 15) << 4) | (d[7] & 15));
+			w(0x20 + r, (d[9] ? 0x80 : 0) | (d[10] ? 0x40 : 0) | (d[5] ? 0x20 : 0) | (d[11] ? 0x10 : 0) | (d[1] & 15));
+			w(0xe0 + r, p[26 + k] & 3);
 		}
 	}
 
@@ -211,18 +231,29 @@ private:
 		if (amt) idx += dir > 0 ? amt : -amt;
 		if (idx < 0 || idx >= 0x1fc) return;   // out of the table: the drivers leave the voice alone
 		int fnum = kFnum[idx % 48], block = std::max(0, idx / 48 - 1);
-		_opl.write(0xa0 + v, fnum & 0xff);
-		_opl.write(0xb0 + v, (keyOn ? 0x20 : 0) | (block << 2) | (fnum >> 8));
+		w(0xa0 + v, fnum & 0xff);
+		w(0xb0 + v, (keyOn ? 0x20 : 0) | (block << 2) | (fnum >> 8));
 		// level 0..63 from channel volume, velocity curve and master volume
 		int a = ((chan(o.ch).vol + 1) * ((_cd ? kVelCd : kVelFloppy)[o.vel & 63] + 1)) >> 6;
 		a = (a * (_master + 1)) >> 4;
 		if (_cd) { if (a) a--; }
 		else { a--; if (a < 0 || a > 63) a = 0; }
 		if (!_enabled) a = 0;
-		int lvl = _cd ? kLevelCd[a] : a;
-		_opl.write(0x40 + kOpOffset[v][1], (o.kslC << 6) | (63 - lvl * o.tlC / 63));
-		if (o.additive) _opl.write(0x40 + kOpOffset[v][0], (o.kslM << 6) | (63 - lvl * o.tlM / 63));
+		if (_stereo) {   // proaudio.drv (WriteVoiceLevel 1000:1a07): the left chip loses pan/2, the right (127-pan)/2, of 63
+			const int pan = chan(o.ch).pan & 127;
+			level(_opl, v, o, kLevelCd[std::max(0, a - a * (pan >> 1) / 63)]);
+			level(_oplB, v, o, kLevelCd[std::max(0, a - a * ((127 - pan) >> 1) / 63)]);
+			return;
+		}
+		const int lvl = _cd ? kLevelCd[a] : a;
+		level(_opl, v, o, lvl);
 	}
+
+	void level(Opl2 &chip, int v, const Voice &o, int lvl) {
+		chip.write(0x40 + kOpOffset[v][1], (o.kslC << 6) | (63 - lvl * o.tlC / 63));
+		if (o.additive) chip.write(0x40 + kOpOffset[v][0], (o.kslM << 6) | (63 - lvl * o.tlM / 63));
+	}
+	void w(int reg, int val) { _opl.write(reg, val); if (_stereo) _oplB.write(reg, val); }
 
 	// Controller 75: voices for this channel; what cannot be given waits as pending.
 	void setVoices(int ch, int n) {
@@ -261,9 +292,9 @@ private:
 
 } // namespace
 
-std::unique_ptr<Synth> makeAdlibSynth(const std::vector<uint8_t> &bank, bool cdDriver) {
+std::unique_ptr<Synth> makeAdlibSynth(const std::vector<uint8_t> &bank, bool cdDriver, bool stereo) {
 	if (bank.size() < 28) return nullptr;
-	return std::make_unique<SierraAdlibSynth>(bank, cdDriver);
+	return std::make_unique<SierraAdlibSynth>(bank, cdDriver || stereo, stereo);   // proaudio.drv exists only in the CD revision
 }
 
 } // namespace jones

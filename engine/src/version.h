@@ -13,7 +13,7 @@
 #define JONES_VERSION_PATCH 7
 #endif
 #ifndef JONES_VERSION_TWEAK
-#define JONES_VERSION_TWEAK 4   // fourth part, 0-9 (0 = not shown: "0.7.7"); from 0.7.7.1 on, see JONES_BUILD
+#define JONES_VERSION_TWEAK 5   // fourth part, 0-9 (0 = not shown: "0.7.7"); from 0.7.7.1 on, see JONES_BUILD
 #endif
 #define JONES_REPLAY_REV 6   // 2: DrawPic shows the picture at the next Animate with its transition (the clock runs on through it)
                              // 3: TextSize measures as the interpreter (192 when no width, a given width kept)

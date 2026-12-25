@@ -53,7 +53,8 @@ inline std::string playerStatus(Vm *vm) {
 			const int home = vm->send(p, "livesAt").s() == 0 ? 40 : 41;
 			st += " bank=" + prop("bankBal") + " rent=" + prop("curRent") + " rentowed=" + prop("rentOwed") + " livesat=" + prop("livesAt") +
 			      " rentweeks=" + std::to_string(cons.isZero() ? 0 : quan(cons, home)) + " wage=" + prop("wage") + " occ=" + prop("occupation") + " dep=" + prop("dependibility") +
-			      " exp=" + prop("experience") + " uniform=" + prop("uniform");
+			      " exp=" + prop("experience") + " uniform=" + prop("uniform") +
+			      " econ=" + std::to_string(vm->global(309).s());   // the economy index: shop prices follow it
 			if (!cons.isZero()) st += " clothes=" + std::to_string(quan(cons, 36)) + "," + std::to_string(quan(cons, 35)) + "," + std::to_string(quan(cons, 34));
 			std::string deg;
 			if (!edu.isZero()) for (int i = 0, n = vm->send(edu, "size").s(); i < n; i++) {
@@ -61,6 +62,21 @@ inline std::string playerStatus(Vm *vm) {
 				if (!it.isZero() && vm->send(it, "quantity").s() >= vm->send(it, "unitsToGraduate").s()) deg += (deg.empty() ? "" : ",") + std::to_string(vm->send(it, "indexNum").s());
 			}
 			st += " degrees=" + (deg.empty() ? std::string("-") : deg);
+			// The four goals (money, happiness, education, career) and how far along, as the goal screen has them, and
+			// the durables owned (indexNum) - the first of each kind bought makes the player happier.
+			{
+				static const char *g[4] = {"monGoal", "hapGoal", "eduGoal", "carGoal"}, *sv[4] = {"monStat", "hapStat", "eduStat", "carStat"};
+				std::string gs, ss;
+				for (int i = 0; i < 4; i++) { gs += (i ? "," : "") + prop(g[i]); ss += (i ? "," : "") + prop(sv[i]); }
+				st += " goals=" + gs + " stats=" + ss;
+				std::string own;
+				Value dur = vm->send(p, "durables");
+				if (!dur.isZero()) for (int i = 0, n = vm->send(dur, "size").s(); i < n; i++) {
+					Value it = vm->send(dur, "at", {I(i)});
+					if (!it.isZero() && vm->send(it, "quantity").s() > 0) own += (own.empty() ? "" : ",") + std::to_string(vm->send(it, "indexNum").s());
+				}
+				st += " owns=" + (own.empty() ? std::string("-") : own);
+			}
 			// Hi-Tech U's own rule (university.sc): a class can be taken while enrollments > degrees + courses in
 			// progress, or == with this course in progress. The bot enrolls by it.
 			std::string prog;
@@ -677,7 +693,7 @@ private:
 	}
 
 	static constexpr int kStatRows = 10;   // rows statRows() adds; buttons follow
-	struct PInfo { int goal[4] = {0, 0, 0, 0}, stat[4] = {0, 0, 0, 0}, cash = 0, pct = 0, wage = 0, degrees = 0, experience = 0, depend = 0; std::string title, employer; bool ok = false; };
+	struct PInfo { int goal[4] = {0, 0, 0, 0}, stat[4] = {0, 0, 0, 0}, cash = 0, pct = 0, wage = 0, degrees = 0; std::string title, employer; bool ok = false; };
 
 	// String number `index` of text resource `res` (the game keeps job titles and employers in resource 700).
 	std::string gameText(int res, int index) {
@@ -709,8 +725,6 @@ private:
 			pi.cash = _vm->send(p, "cash").s();
 			pi.wage = _vm->send(p, "wage").s();
 			pi.degrees = _vm->send(p, "numDegrees").s();
-			pi.experience = _vm->send(p, "experience").s();
-			pi.depend = _vm->send(p, "dependibility").s();
 			int works = _vm->send(p, "worksAt").s();
 			if (works) { pi.employer = gameText(700, works + 71); pi.title = gameText(700, _vm->send(p, "occupation").s()); }
 			pi.pct = sg > 0 ? std::min(100, ss * 100 / sg) : 0;
@@ -734,7 +748,7 @@ private:
 		std::string job = pi.title.empty() ? "Not working" : pi.title + " at " + pi.employer;
 		r.push_back({pi.ok ? "Job  " + job : "", "", false});
 		r.push_back({pi.ok ? "Wage  " + (pi.title.empty() ? std::string("none") : "$" + std::to_string(pi.wage) + " an hour") : "", "", false});
-		r.push_back({pi.ok ? "Degrees " + std::to_string(pi.degrees) + "  Experience " + std::to_string(pi.experience) + "  Depend " + std::to_string(pi.depend) : "", "", false});
+		r.push_back({pi.ok ? "Degrees  " + std::to_string(pi.degrees) : "", "", false});   // (experience and dependability stay hidden, as in the game)
 		r.push_back({"", "", false});
 	}
 
@@ -1004,6 +1018,17 @@ private:
 			if (FILE *f = fopen(dump, "a")) {
 				fprintf(f, "turn %zu poll %ld:", _seg + 1, poll);
 				for (int i = 0; i < 700; i++) { Value v = _vm->global(i); if (v.seg == 0) fprintf(f, " %d=%u", i, (unsigned)v.off); }
+				fprintf(f, "\n");
+				fclose(f);
+			}
+		}
+		if (const char *dump = getenv("JONES_DUMP_GOALS")) {   // debugging the bots: every player's goals and progress, per turn
+			if (FILE *f = fopen(dump, "a")) {
+				fprintf(f, "turn %zu week %d:", _seg + 1, _vm->global(372).s());
+				for (size_t i = 0; i < _names.size(); i++) {
+					PInfo pi = readPlayer(i);
+					fprintf(f, " seat%zu %d/%d %d/%d %d/%d %d/%d", i, pi.stat[0], pi.goal[0], pi.stat[1], pi.goal[1], pi.stat[2], pi.goal[2], pi.stat[3], pi.goal[3]);
+				}
 				fprintf(f, "\n");
 				fclose(f);
 			}

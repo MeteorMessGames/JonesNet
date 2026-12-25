@@ -178,6 +178,15 @@ struct SoundSystem::Playing {
 	uint32_t started = 0;      // order of play() calls: newer sounds get hardware voices first
 	struct ChanVoices { int channel, voices, priority; };
 	std::vector<ChanVoices> voices;   // from the channel headers of the track in use
+	int priority = 0;          // the Sound object's priority: the play list runs highest first
+	bool bed = false;          // started with playBed: every channel keeps its own number (don't remap)
+	// The track's channel entries in order, for the channel mapping (header flags and byte 2 as the interpreter keeps
+	// them: the first entry of a channel gives its voices and priority, the flags of every entry count).
+	std::vector<int> order;
+	int chVoices[16] = {0}, chPrio[16] = {0};
+	int fVoices[16] = {0}, fPrio[16] = {0};   // the floppy interpreter's: 1 voice, priority 0, then each entry's non-zero values
+	bool chSet[16] = {false}, dontMap[16] = {false}, dontRemap[16] = {false}, muted[16] = {false};
+	bool on[16] = {true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true};   // has a device channel (else silent)
 	int chanVol[16] = {100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100};   // last controller 7 per channel
 };
 
@@ -186,6 +195,7 @@ SoundSystem::SoundSystem(const ResourceManager &rm) : _rm(rm) {
 		{"sb", "AdLib / Sound Blaster FM (OPL2)", DeviceKind::Music, 0x00, false, "OPL2 FM synthesis; AdLib and Sound Blaster FM are the same chip"},
 		{"mt32", "Roland MT-32", DeviceKind::Music, 0x0c, true, "emulated with Munt when the MT-32 ROM files are present, otherwise MT-32 timbres mapped onto a General MIDI soundfont"},
 		{"gm", "General MIDI (soundfont)", DeviceKind::Music, 0x0c, true, "General MIDI soundfont synthesizer"},
+		{"pas", "Pro Audio Spectrum (stereo FM)", DeviceKind::Music, 0x00, false, "two OPL2 chips, left and right, with the channels' pan split between them as Sierra's proaudio.drv does"},
 		{"cms", "Creative Music System / Game Blaster", DeviceKind::Music, 0x09, false, "two SAA1099 chips, 12 voices, stereo, as Sierra's cms.drv plays them"},
 		{"tandy", "Tandy 3-voice", DeviceKind::Music, 0x13, false, "SN76496, 3 tone voices, as Sierra's tandy3v.drv plays them"},
 		{"ps1", "IBM PS/1", DeviceKind::Music, 0x13, false, "the Tandy chip and driver logic, with ibmps1.drv's own volume curve (quieter, gentler fades)"},
@@ -221,6 +231,7 @@ public:
 	void noteOff(int ch, int key) override { put([=](Synth &s) { s.noteOff(ch, key); }); }
 	void pitchBend(int ch, int v) override { put([=](Synth &s) { s.pitchBend(ch, v); }); }
 	void silence(int ch) override { put([=](Synth &s) { s.silence(ch); }); }
+	void routeChannel(int ch, int dev) override { put([=](Synth &s) { s.routeChannel(ch, dev); }); }
 	void tick() override { put([](Synth &s) { s.tick(); }); }
 	void reverb(int n) override { put([=](Synth &s) { s.reverb(n); }); }
 	int hardwareVoices() const override { return _s->hardwareVoices(); }
@@ -275,7 +286,7 @@ SoundSystem::~SoundSystem() { _timed = nullptr; _synth.reset(); if (_sfBase) tsf
 
 bool SoundSystem::implemented(const std::string &key) const {
 	if (speechImplemented(key)) return true;
-	if (key == "speaker" || key == "adlib" || key == "sb" || key == "cms" || key == "tandy" || key == "ps1") return true;
+	if (key == "speaker" || key == "adlib" || key == "sb" || key == "cms" || key == "tandy" || key == "ps1" || key == "pas") return true;
 	if (key == "mt32" && !findMt32Roms(mt32RomDirs()).control.empty()) return true;
 	if (key == "mt32" || key == "gm") return !findSoundfont().empty();
 	return false;
@@ -309,11 +320,11 @@ std::unique_ptr<Synth> SoundSystem::makeSynth(const std::string &key) {
 		if (const ResEntry *e = _rm.find((uint8_t)ResType::Patch, 101)) _rm.read(*e, d);
 		return key == "cms" ? makeCmsSynth(d, cd) : makeTandySynth(d, key == "ps1", cd);
 	}
-	if (key == "adlib" || key == "sb") {   // AdLib and Sound Blaster FM are the same chip
+	if (key == "adlib" || key == "sb" || key == "pas") {   // AdLib and Sound Blaster FM are the same chip; Pro Audio has two
 		std::vector<uint8_t> d;
 		if (const ResEntry *e = _rm.find((uint8_t)ResType::Patch, 3)) _rm.read(*e, d);
 		if (d.size() < 1344) return nullptr;
-		return makeAdlibSynth(d, cd);
+		return makeAdlibSynth(d, cd, key == "pas");
 	}
 	if (key == "mt32") {   // the real module's sound, from the user's own ROM files
 		_mt32Roms.clear();
@@ -362,10 +373,10 @@ void SoundSystem::masterVolume(int v) {
 }
 
 int SoundSystem::polyphony() const {
-	// std.drv 1, tandy3v.drv / ibmps1.drv 3, adl.drv / sndblast.drv 9, cms.drv 12, mt32.drv 32 (GM: as MT-32).
+	// std.drv 1, tandy3v.drv / ibmps1.drv 3, adl.drv / sndblast.drv / proaudio.drv 9, cms.drv 12, mt32.drv 32 (GM: as MT-32).
 	if (_musicKey == "speaker") return 1;
 	if (_musicKey == "tandy" || _musicKey == "ps1") return 3;
-	if (_musicKey == "sb") return 9;
+	if (_musicKey == "sb" || _musicKey == "pas") return 9;   // proaudio.drv too
 	if (_musicKey == "cms") return 12;
 	return 32;
 }
@@ -440,6 +451,19 @@ void SoundSystem::buildSongFor(Playing &p) {
 	for (const SoundChannel &c : it->second)
 		if (c.number != 15 && (c.flags & 15)) p.voices.push_back({c.number, c.flags & 15, c.flags >> 4});
 	std::stable_sort(p.voices.begin(), p.voices.end(), [](const Playing::ChanVoices &a, const Playing::ChanVoices &b) { return a.priority > b.priority; });
+	p.order.clear();
+	for (int c = 0; c < 16; c++) { p.chVoices[c] = p.chPrio[c] = 0; p.chSet[c] = p.dontMap[c] = p.dontRemap[c] = p.muted[c] = false; }
+	for (int c = 0; c < 16; c++) { p.fVoices[c] = 1; p.fPrio[c] = 0; }
+	for (const SoundChannel &c : it->second) {   // as the interpreter loads them (CD 2097:0713, floppy sciv256 2181:0797)
+		if (c.digital) continue;
+		if (c.flags & 15) p.fVoices[c.number] = c.flags & 15;
+		if (c.flags >> 4) p.fPrio[c.number] = c.flags >> 4;
+		p.order.push_back(c.number);
+		if (c.hi & 1) { p.dontMap[c.number] = true; continue; }   // played on its own channel, outside the map
+		if (c.hi & 2) p.dontRemap[c.number] = true;
+		if (c.hi & 4) p.muted[c.number] = true;
+		if (!p.chSet[c.number]) { p.chSet[c.number] = true; p.chVoices[c.number] = c.flags & 15; p.chPrio[c.number] = c.flags >> 4; }
+	}
 	p.song.loopTick = -1;
 	for (auto &e : p.song.events) if (e.status == 0xcf && e.a == 0x7f && p.song.loopTick < 0) p.song.loopTick = e.tick;
 }
@@ -488,10 +512,12 @@ void SoundSystem::dispose(int handle) {
 	assignVoices();
 }
 
-void SoundSystem::play(int handle, int loop, int volume) {
+void SoundSystem::play(int handle, int loop, int volume, int priority, bool bed) {
 	std::lock_guard<std::mutex> lk(_mu);
 	if (handle < 1 || handle > (int)_sounds.size() || !_sounds[handle - 1]) return;
 	Playing &p = *_sounds[handle - 1];
+	p.priority = priority;
+	p.bed = bed;
 	p.next = 0; p.tick = 0; p.elapsed = 0;
 	p.playing = !p.song.events.empty();
 	p.paused = false;
@@ -503,6 +529,13 @@ void SoundSystem::play(int handle, int loop, int volume) {
 	if (!p.playing) p.signal = -1;   // nothing to play: finish immediately so the script gets its cue
 	p.started = ++_playSerial;
 	if (_synth) for (int c = 0; c < 16; c++) { _synth->control(p.slot * 16 + c, 7, 100); _synth->control(p.slot * 16 + c, 10, 64); }
+	assignVoices();
+}
+
+void SoundSystem::setPriority(int handle, int priority) {
+	std::lock_guard<std::mutex> lk(_mu);
+	if (handle < 1 || handle > (int)_sounds.size() || !_sounds[handle - 1]) return;
+	_sounds[handle - 1]->priority = priority;
 	assignVoices();
 }
 
@@ -588,7 +621,7 @@ void SoundSystem::dispatch(Playing &p, const MidiEvent &e) {
 	int ch = p.slot * 16 + e.channel();
 	switch (e.status & 0xf0) {
 	case 0x80: _synth->noteOff(ch, e.a); break;
-	case 0x90: _synth->noteOn(ch, e.a, e.b * effVol(p) / 127); break;
+	case 0x90: if (p.on[e.channel()]) _synth->noteOn(ch, e.a, e.b * effVol(p) / 127); break;   // no device channel: silent
 	case 0xb0:
 		if (e.channel() == 15) break;                    // SCI control channel
 		if (e.a == 7) { p.chanVol[e.channel()] = e.b; _synth->control(ch, 7, e.b * effVol(p) / 127); }
@@ -849,6 +882,8 @@ void SoundSystem::tickAll() {
 void SoundSystem::assignVoices() {
 	_voicesDirty = false;
 	if (!_synth) return;
+	if (usesChannelMap()) { mapChannels(); return; }
+	for (auto &p : _sounds) if (p) for (int c = 0; c < 16; c++) p->on[c] = true;
 	int left = _synth->hardwareVoices();
 	if (!left) return;
 	std::vector<const Playing *> order;
@@ -873,6 +908,213 @@ void SoundSystem::assignVoices() {
 	for (auto &kv : want) {
 		auto s = _voicesSent.find(kv.first);
 		if (s == _voicesSent.end() || s->second < kv.second) _synth->control(kv.first, 75, kv.second);
+	}
+	_voicesSent = want;
+}
+
+bool SoundSystem::usesChannelMap() const {
+	// MT-32 only with the module itself: the soundfont stand-in has no custom timbres for a moved part to play.
+	return _musicKey == "sb" || _musicKey == "pas" || _musicKey == "cms" || _musicKey == "tandy" || _musicKey == "ps1" || _musicKey == "speaker" ||
+	       (_musicKey == "mt32" && !_mt32Roms.empty());
+}
+
+// scidhv 2097:0a15 (re/scidhv/decomp/sound-tables.txt). The play list runs by sound priority, highest first, a newer
+// sound ahead of older ones of the same priority (2097:080d). Each sound's channels, in track order, get a device
+// channel within the driver's range and their voices; a channel with header priority p > 0 is non-essential and ranks
+// 16 - p + 16 * (its sound's place in the list) - the highest number goes first when room is needed. A non-essential
+// channel that does not fit is left out; an essential one (p = 0) takes the place and voices of non-essential ones,
+// and if even that is not enough the whole sound is left out. Channels left out are silent.
+void SoundSystem::mapChannels() {
+	const bool mt32 = _musicKey == "mt32";
+	const int first = _musicKey == "tandy" || _musicKey == "ps1" || mt32 ? 1 : 0, last = mt32 ? 8 : 15;   // driver fn 1: CL / CH
+	int freeV = polyphony();                                                              // driver fn 0: CL
+	struct Dev { const Playing *s = nullptr; int c = -1, voices = 0, prio = 0; bool dr = false; };
+	Dev map[16];
+	std::vector<Playing *> list;
+	for (auto &p : _sounds) if (p && p->playing) list.push_back(p.get());
+	std::stable_sort(list.begin(), list.end(), [](const Playing *a, const Playing *b) {
+		return a->priority != b->priority ? a->priority > b->priority : a->started > b->started;
+	});
+	auto lowest = [&]() {   // the mapped channel with the highest rank number (first of equals); -1 if all are essential
+		int best = -1, hi = 0;
+		for (int d = 0; d < 16; d++) if (map[d].prio > hi) { hi = map[d].prio; best = d; }
+		return best;
+	};
+	auto evict = [&](int d) { freeV += map[d].voices; map[d] = Dev(); };
+	const bool cdServer = _rm.hasSet(0) || _rm.hasSet(1) ? _rm.policy().logic == 1 : _rm.layout() == "4/28";
+	if (!cdServer) {
+		// The floppy interpreter (sciv256 2181:0bd0) is simpler: slot 0 of its list is never filled, so every sound
+		// takes this path. A channel takes the highest free device channel if its voices are free; otherwise it pushes
+		// out mapped channels that rank below it (any channel may, not only essential ones), lowest first, until its
+		// voices are free, and takes the last one's place. An essential channel that cannot be placed leaves the whole
+		// sound out. No header flags, no playBed, no channel kept on its own number.
+		for (size_t i = 0; i < list.size(); i++) {
+			const Playing *s = list[i];
+			if (s->paused) continue;
+			Dev backup[16];
+			std::copy(map, map + 16, backup);
+			const int backupFree = freeV, base = 16 * ((int)i + 1);
+			bool failed = false;
+			for (int c : s->order) {
+				if (c >= 15) continue;
+				const int need = s->fVoices[c], prio = s->fPrio[c] ? 16 - s->fPrio[c] + base : 0;
+				int dh = -1;
+				bool already = false;
+				for (int d = first; d <= last; d++) {
+					if (map[d].s == s && map[d].c == c) { already = true; break; }
+					if (!map[d].s) dh = d;
+				}
+				if (already) continue;
+				if (dh >= 0 && need <= freeV) { map[dh] = Dev{s, c, need, prio, false}; freeV -= need; continue; }
+				int tmp = freeV, thr = 0;
+				std::vector<int> cands;
+				bool placed = false;
+				for (;;) {
+					int best = -1, hi = 0;
+					for (int d = first; d <= last; d++) {
+						const int r = map[d].prio;
+						if (r > prio && (thr == 0 || r < thr) && r > hi) { hi = r; best = d; }
+					}
+					if (best < 0) break;
+					thr = hi;
+					cands.push_back(best);
+					tmp += map[best].voices;
+					if (need <= tmp) {
+						for (int d : cands) evict(d);
+						map[best] = Dev{s, c, need, prio, false};
+						freeV -= need;
+						placed = true;
+						break;
+					}
+				}
+				if (!placed && !prio) { failed = true; break; }
+			}
+			if (failed) { std::copy(backup, backup + 16, map); freeV = backupFree; }
+		}
+	}
+	for (size_t i = 0; i < list.size() && cdServer; i++) {
+		const Playing *s = list[i];
+		if (s->paused) continue;
+		Dev backup[16];
+		std::copy(map, map + 16, backup);
+		const int backupFree = freeV, bp = 16 * (int)i;
+		bool failed = false;
+		for (int c : s->order) {
+			if (c == 15 || s->dontMap[c] || s->muted[c]) continue;
+			const int need = s->chVoices[c], prio = s->chPrio[c] ? 16 - s->chPrio[c] + bp : 0;
+			const bool dr = s->dontRemap[c] || s->bed;
+			int dh = -1;
+			if (dr && !map[c].s) dh = c;
+			else {
+				bool already = false;
+				for (int d = 0; d < 16; d++) {
+					if (!map[d].s) { if (d >= first && d <= last) dh = d; }
+					else if (map[d].s == s && map[d].c == c) { already = true; break; }
+				}
+				if (already) continue;
+				if (dh < 0) {
+					if (prio) continue;
+					dh = lowest();
+					if (dh < 0) { failed = true; break; }
+					evict(dh);
+				}
+			}
+			bool skip = false;
+			while (need > freeV) {
+				if (prio) { skip = true; break; }
+				int e = lowest();
+				if (e < 0) { failed = true; break; }
+				evict(e);
+			}
+			if (failed) break;
+			if (skip) continue;
+			map[dh] = Dev{s, c, need, prio, dr};
+			freeV -= need;
+			if (!dr || dh == c) continue;
+			if (!map[c].dr) { std::swap(map[dh], map[c]); continue; }   // its own channel's holder can move
+			if (prio) { evict(dh); continue; }                          // collision, this one non-essential: dropped
+			if (map[c].prio == 0) { failed = true; break; }             // two essential channels want the same number
+			// It takes the place of the non-essential one holding its number. The original subtracts the voices a
+			// second time here (2097:0efd-0f29: placed at dh, then moved without giving dh's back): kept as it is.
+			freeV += map[c].voices;
+			map[c] = Dev{s, c, need, prio, true};
+			map[dh] = Dev();
+			freeV -= need;
+		}
+		if (failed) { std::copy(backup, backup + 16, map); freeV = backupFree; }
+	}
+	// Where each placed channel ends up (CD 2097:104f-130b, floppy 2181:100b-10fb). A channel kept on its own number
+	// stays there. Any other one goes back to the device channel it had in the last map, if it had one (CD: within the
+	// driver's range, and not a number kept by another; floppy: any free one). The rest, in the order of the channels
+	// they were given above, take the highest free device channel from the top of the range down - so a sound started
+	// alone ends up in its track order from the bottom up. The interpreter maps again on every play and stop, so a
+	// sound started again (freed and played: a new serial here) is placed afresh. Only the MT-32 hears the numbers.
+	{
+		Dev fin[16];
+		bool keep[16];
+		for (int d = 0; d < 16; d++) keep[d] = map[d].s && map[d].dr;
+		for (int d = 0; d < 16; d++) {
+			if (!map[d].s) continue;
+			if (keep[d] && cdServer) { fin[d] = map[d]; map[d] = Dev(); continue; }
+			const int lo = cdServer ? first : 0, hi = cdServer ? last : 15;
+			for (int e = lo; e <= hi; e++) {
+				if (_prevOwner[e] != map[d].s->started || _prevChannel[e] != map[d].c) continue;
+				if (cdServer ? !keep[e] : !fin[e].s) { fin[e] = map[d]; map[d] = Dev(); }
+				break;
+			}
+		}
+		int top = last + 1;
+		for (int d = 0; d < 16; d++) {
+			if (!map[d].s) continue;
+			int b = top;
+			do b--; while (b >= 0 && fin[b].s);
+			if (b < 0) break;
+			top = b;
+			fin[b] = map[d];
+		}
+		for (int d = 0; d < 16; d++) {
+			map[d] = fin[d];
+			_prevOwner[d] = map[d].s ? map[d].s->started : 0;
+			_prevChannel[d] = map[d].s ? map[d].c : -1;
+		}
+	}
+	if (getenv("JONES_CHANNEL_MAP")) {   // debugging: the map as the original would leave it
+		std::string m;
+		for (int d = 0; d < 16; d++) if (map[d].s) m += " " + std::to_string(d) + "=" + std::to_string(map[d].s->number) + ":" + std::to_string(map[d].c) + "v" + std::to_string(map[d].voices);
+		std::string off;
+		for (const Playing *p : list) {
+			if (p->paused) continue;
+			for (int c : p->order) {
+				if (c == 15 || p->dontMap[c]) continue;
+				bool got = false;
+				for (int d = 0; d < 16; d++) if (map[d].s == p && map[d].c == c) got = true;
+				if (!got && off.find(" " + std::to_string(p->number) + ":" + std::to_string(c) + " ") == std::string::npos) off += " " + std::to_string(p->number) + ":" + std::to_string(c) + " ";
+			}
+		}
+		LOGI("channel map (%d voices free):%s%s%s", freeV, m.c_str(), off.empty() ? "" : " | silent:", off.c_str());
+	}
+	std::map<int, int> want;
+	for (auto &p : _sounds) {
+		if (!p) continue;
+		bool on[16];
+		for (int c = 0; c < 16; c++) on[c] = c == 15 || (cdServer && p->dontMap[c]);
+		int dev[16];
+		for (int c = 0; c < 16; c++) dev[c] = on[c] && c != 15 ? c : -1;
+		for (int d = 0; d < 16; d++) if (map[d].s == p.get()) { on[map[d].c] = true; dev[map[d].c] = d; want[p->slot * 16 + map[d].c] = map[d].voices; }
+		if (mt32 && _synth) for (int c = 0; c < 15; c++) _synth->routeChannel(p->slot * 16 + c, dev[c]);
+		for (int c = 0; c < 16; c++) {
+			if (p->on[c] && !on[c] && _synth) _synth->silence(p->slot * 16 + c);   // lost its device channel: notes off
+			p->on[c] = on[c];
+		}
+	}
+	for (auto &kv : _voicesSent) {   // take voices away first so they are free for the others
+		auto w = want.find(kv.first);
+		int n = w == want.end() ? 0 : w->second;
+		if (n < kv.second) _synth->control(kv.first, 75, n);
+	}
+	for (auto &kv : want) {
+		auto s = _voicesSent.find(kv.first);
+		if (s == _voicesSent.end() || s->second != kv.second) _synth->control(kv.first, 75, kv.second);
 	}
 	_voicesSent = want;
 }

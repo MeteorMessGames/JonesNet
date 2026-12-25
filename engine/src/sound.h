@@ -10,7 +10,9 @@ namespace jones {
 // One MIDI-like channel track inside a sound resource.
 struct SoundChannel {
 	int number = 0;          // MIDI channel 0-15 (15 carries SCI control events)
-	int flags = 0;
+	int flags = 0;           // header byte 2: voices (low nibble) and priority (high nibble, 0 = essential)
+	int hi = 0;              // header byte 1's high nibble: 1 = don't map, 2 = don't remap, 4 = muted
+	bool digital = false;    // a digital (0xFE) track entry
 	std::vector<uint8_t> data;   // events, starting after the 2-byte channel header
 };
 

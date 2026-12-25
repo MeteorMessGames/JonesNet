@@ -89,6 +89,7 @@ struct Curl {
 	int (*perform)(void *) = nullptr;
 	int (*getinfo)(void *, int, ...) = nullptr;
 	void (*reset)(void *) = nullptr;
+	void (*cleanup)(void *) = nullptr;
 	const char *(*strerror)(int) = nullptr;
 	void *(*slistAppend)(void *, const char *) = nullptr;
 	void (*slistFree)(void *) = nullptr;
@@ -114,10 +115,11 @@ const Curl &curl() {
 		c.perform = (int (*)(void *))sym("curl_easy_perform");
 		c.getinfo = (int (*)(void *, int, ...))sym("curl_easy_getinfo");
 		c.reset = (void (*)(void *))sym("curl_easy_reset");
+		c.cleanup = (void (*)(void *))sym("curl_easy_cleanup");
 		c.strerror = (const char *(*)(int))sym("curl_easy_strerror");
 		c.slistAppend = (void *(*)(void *, const char *))sym("curl_slist_append");
 		c.slistFree = (void (*)(void *))sym("curl_slist_free_all");
-		c.ok = globalInit && c.init && c.setopt && c.perform && c.getinfo && c.reset && c.strerror && c.slistAppend && c.slistFree
+		c.ok = globalInit && c.init && c.setopt && c.perform && c.getinfo && c.reset && c.cleanup && c.strerror && c.slistAppend && c.slistFree
 		       && globalInit(3) == 0;
 	});
 	return c;
@@ -133,7 +135,12 @@ size_t collect(char *p, size_t size, size_t n, void *ud) {
 bool viaLibcurl(const HttpRequest &r, HttpResponse &out) {
 	const Curl &c = curl();
 	if (!c.ok) return false;
-	thread_local void *h = nullptr;
+	// The handle (its connection, and the pipes libcurl keeps with it) is closed when its thread ends: a turn upload
+	// runs on a new thread each time, and a handle left behind per thread ran a long game out of file handles
+	// (a limit of 1024 was reached after about 220 turns: name lookups then failed and the turn could not be sent).
+	struct Handle { void *h = nullptr; ~Handle() { if (h) curl().cleanup(h); } };
+	thread_local Handle th;
+	void *&h = th.h;
 	if (!h) h = c.init();
 	if (!h) return false;
 	c.reset(h);   // options back to defaults; the open connection and DNS cache stay

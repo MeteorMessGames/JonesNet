@@ -19,6 +19,8 @@ bool SoundRes::parse(const std::vector<uint8_t> &d) {
 			if (off + size > d.size() || size < 2) continue;
 			SoundChannel c;
 			c.number = d[off] & 15;
+			c.hi = d[off] >> 4;
+			c.digital = d[off] == 0xfe;
 			c.flags = d[off + 1];
 			c.data.assign(d.begin() + off + 2, d.begin() + off + size);
 			list.push_back(std::move(c));
