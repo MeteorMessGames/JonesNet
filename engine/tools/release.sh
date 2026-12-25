@@ -1,14 +1,15 @@
 #!/bin/sh
 # Builds a release and (with --deploy) publishes it to the update server.
-#   tools/release.sh [--deploy] [--force-online] [--linux]
+#   tools/release.sh [--deploy] [--force-online] [--linux] [--no-win-check]
 # Reads the version from src/version.h and the notes from ../release-notes/<version>.txt ("- " lines).
 #   --force-online  online play needs this build from now on (older copies get "out of date")
 #   --linux         also publish the Linux binary (build-release/jones)
+#   --no-win-check  skip the replay check of jones.exe on the Windows machine (tools/replay-check-win.sh)
 # Needs SDL2_DIR for the Windows build (see build-win.sh) and engine/server.url.
 set -e
 cd "$(dirname "$0")/.."
-DEPLOY=; FORCE=; LINUX=
-for a in "$@"; do case "$a" in --deploy) DEPLOY=1;; --force-online) FORCE=1;; --linux) LINUX=1;; *) echo "unknown option $a"; exit 2;; esac; done
+DEPLOY=; FORCE=; LINUX=; NOWIN=
+for a in "$@"; do case "$a" in --deploy) DEPLOY=1;; --force-online) FORCE=1;; --linux) LINUX=1;; --no-win-check) NOWIN=1;; *) echo "unknown option $a"; exit 2;; esac; done
 # Where releases go: RELEASE_HOST (ssh name) and RELEASE_DIR (the server's releases folder), from the environment or
 # engine/release.conf (git-ignored, shell syntax).
 [ -f release.conf ] && . ./release.conf
@@ -33,6 +34,12 @@ REPLAY_CFG=speech=dac-sb tools/replay-check.sh build-release/jones || { echo "on
 
 echo "== Windows build"
 OUT=build-win-release RELEASE=1 tools/build-win.sh >/dev/null
+if [ -n "$NOWIN" ]; then echo "== Windows replay check SKIPPED (--no-win-check)"
+else
+	echo "== Windows replay check (on the Windows machine in release.conf)"
+	tools/replay-check-win.sh build-win-release || { echo "the Windows build does not replay the kept online games (or the check could not run): not releasing (--no-win-check skips it)"; exit 1; }
+	REPLAY_CFG=speech=dac-sb tools/replay-check-win.sh build-win-release || { echo "the Windows build replays differently with Sound Blaster speech: not releasing"; exit 1; }
+fi
 STAGE=release-out/$BUILD
 rm -rf "$STAGE"; mkdir -p "$STAGE/win64"
 cp build-win-release/jones.exe build-win-release/SDL2.dll "$STAGE/win64/"

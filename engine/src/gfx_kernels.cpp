@@ -709,9 +709,17 @@ void registerGraphicsKernels(Vm &vm, Graphics &g) {
 		return I(m && a[1].s() == 112 ? (m->enabled ? 1 : 0) : 0);
 	});
 	auto armed = std::make_shared<bool>(true);   // the top-edge hover opens the bar again only after the pointer has left the edge
-	vm.setKernel("MenuSelect", [G, menus, armed](Vm &v, int argc, Value *a) {
+	vm.setKernel("MenuSelect", [G, menus, armed, findItem](Vm &v, int argc, Value *a) {
 		if (argc < 1 || !G->menuBar || menus->empty() || !v.objectAt(a[0])) return I(0);
 		const bool host = (bool)G->barAction;   // online: host screens only
+		if (host && G->removalTurn && G->removalTurn()) {   // ... but in the turn that takes a forfeited player out, the game's
+			Value ev = a[0];                                  // own Ctrl-Z does it: a key in the log, so every client replays it
+			MItem *del = findItem(769);
+			if (!prop(v, ev, "claimed") && (prop(v, ev, "type") & 4) && prop(v, ev, "message") == 26 && del && del->enabled) {
+				setProp(v, ev, "claimed", 1);
+				return I(769);
+			}
+		}
 		if (host && !(G->barAllowed && G->barAllowed())) return I(0);
 		Value ev = a[0];
 		if (prop(v, ev, "claimed")) return I(0);

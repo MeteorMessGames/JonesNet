@@ -152,7 +152,7 @@ public:
 	// countdown to a stand-in bot when they lost their connection, and that a bot (run by the server) plays for them.
 	std::string noticeLine() const {
 		if (_mode != Replay || !_liveWatch || _names.empty()) return std::string();
-		const std::string who = _names[_seg % _names.size()];
+		const std::string who = _names[seatOf(_seg)];
 		if (_sBot) return who + " IS AWAY: A BOT IS PLAYING";
 		if (_waitingFor.empty()) return std::string();
 		int left = _sLeft;
@@ -183,7 +183,7 @@ public:
 	std::string ctlStatus() {
 		static const char *names[] = {"none", "setup", "replay", "live", "waiting", "resume"};
 		std::string st = "online=" + std::to_string(_gid) + " mode=" + names[_mode] + " turn=" + std::to_string(_seg + 1) + " turns=" + std::to_string(_hist.size()) +
-		       " seat=" + std::to_string(_my) + " turnseat=" + std::to_string(_names.empty() ? 0 : (int)(_seg % _names.size()));
+		       " seat=" + std::to_string(_my) + " turnseat=" + std::to_string(_names.empty() ? 0 : (int)seatOf(_seg));
 		if (_vm) st += playerStatus(_vm);
 		return st;
 	}
@@ -193,7 +193,9 @@ public:
 private:
 	struct Ev { long poll; int type, msg, mods, x, y; };
 	struct Mv { long poll; int x, y; };
-	struct Seg { std::vector<Ev> ev; std::vector<Mv> mv; long end = 0; std::string hash; };
+	// seat: whose turn it was (from the server; -1 for one being played); forfeit: the turn that took a player whose
+	// clock ran out out of the game (the game's own Delete Current Player, Ctrl-Z, is let through only in it).
+	struct Seg { std::vector<Ev> ev; std::vector<Mv> mv; long end = 0; std::string hash; int seat = -1; bool forfeit = false; };
 	enum Mode { None, Pre, Replay, Live, Wait, Resume };
 
 	// ---------- live relay ----------
@@ -268,6 +270,24 @@ private:
 	// (_sBot), or seconds left before one does (_sLeft, -1: not counting down) as of _sAt.
 	std::atomic<bool> _sBot{false};
 	std::atomic<int> _sLeft{-1};
+	bool _removal = false;   // my seat's clock ran out: this client (the server's stand-in bot) plays the turn that takes it out
+	// Whose turn segment k is: the server's record for turns played; after them, the next seat still in the game
+	// (a seat whose removal turn has been played is out, as the game's own turn order has it).
+	size_t seatOf(size_t k) const {
+		const size_t n = _names.size();
+		if (!n) return 0;
+		if (k < _hist.size() && _hist[k].seat >= 0) return (size_t)_hist[k].seat;
+		if (k < n || k == 0) return k % n;
+		size_t s = seatOf(k - 1);
+		std::vector<bool> out(n, false);
+		for (size_t i = 0; i < k && i < _hist.size(); i++) if (_hist[i].forfeit) out[seatOf(i)] = true;
+		for (size_t i = 0; i < n; i++) { s = (s + 1) % n; if (!out[s]) break; }
+		return s;
+	}
+public:
+	// The turn being run takes a player out (see Seg::forfeit): the same on every client, played or replayed.
+	bool removalTurn() const { return _seg < _hist.size() ? _hist[_seg].forfeit : (_mode == Live || _mode == Resume) && _removal; }
+private:
 	std::atomic<uint64_t> _sAt{0};
 	bool _realtime = false;     // never fast-forward this segment
 
@@ -301,7 +321,7 @@ private:
 						_inN++;
 					} else if ((k == "turn" || k == "done" || k == "skip") && (int)d["seq"].num(-1) > turn) _inFinished = true;
 				}
-				standinInfo(r.json["game"], (size_t)turn % _names.size());
+				standinInfo(r.json["game"], seatOf((size_t)turn));
 				_inCaught = true;
 			}
 		});
@@ -334,7 +354,7 @@ private:
 				_inEv.clear(); _inMv.clear();
 				fin = _inFinished; restart = _inRestart; caught = _inCaught; horizon = _inHorizon;
 			}
-			if (restart) { stopIn(); rejoin(_names[_seg % _names.size()] + " started the turn again"); }
+			if (restart) { stopIn(); rejoin(_names[seatOf(_seg)] + " started the turn again"); }
 			if (fin) { finishLive(); return; }
 			if (caught && poll <= horizon) break;
 			stalled = true;
@@ -376,7 +396,7 @@ private:
 			return;
 		}
 		if (SDL_GetTicks64() - t0 < 1000) return;
-		_waitingFor = _names[_seg % _names.size()];
+		_waitingFor = _names[seatOf(_seg)];
 		LOGI("online %d: waiting for %s's moves", _gid, _waitingFor.c_str());
 		if (_h.mute) _h.mute(true);   // the game's clock stands still: the music would hang on its last notes
 		if (_h.present) _h.present();
@@ -398,7 +418,7 @@ private:
 			same = a.poll == b.poll && a.type == b.type && a.msg == b.msg && a.mods == b.mods && a.x == b.x && a.y == b.y;
 		}
 		for (size_t i = 0; same && i < played.mv.size(); i++) same = played.mv[i].poll == rec.mv[i].poll && played.mv[i].x == rec.mv[i].x && played.mv[i].y == rec.mv[i].y;
-		if (!same) rejoin(_names[_seg % _names.size()] + "'s turn was played again from its start" + (_sBot ? " by a stand-in bot" : ""));
+		if (!same) rejoin(_names[seatOf(_seg)] + "'s turn was played again from its start" + (_sBot ? " by a stand-in bot" : ""));
 	}
 	void waitFinished() {
 		uint64_t t0 = SDL_GetTicks64();
@@ -628,6 +648,8 @@ private:
 				Seg s;
 				s.end = (long)st["end"].num();
 				s.hash = st["hash"].str();
+				s.seat = (int)t[i]["seat"].num(-1);
+				s.forfeit = st["forfeit"].boolean();
 				if (t[i]["kind"].str() == "skip" || !decode(unb64(st["log"].str()), segStart(_hist.size()), s)) { _lastError = "a turn on the server could not be read"; return false; }
 				_hist.push_back(std::move(s));
 			}
@@ -649,7 +671,7 @@ private:
 	}
 
 	void upload(long poll, const std::string &hash, bool final) {
-		std::string st = "{\"v\":2,\"end\":" + std::to_string(poll) + ",\"hash\":" + Json::quote(hash) + ",\"log\":" + Json::quote(b64(encode(_liveSeg, segStart(_seg)))) + "}";
+		std::string st = "{\"v\":2,\"end\":" + std::to_string(poll) + ",\"hash\":" + Json::quote(hash) + (_removal ? ",\"forfeit\":true" : "") + ",\"log\":" + Json::quote(b64(encode(_liveSeg, segStart(_seg)))) + "}";
 		std::string sum = "{\"events\":" + std::to_string(_liveSeg.ev.size()) + "}";
 		for (;;) {
 			// The upload runs on its own thread while the "sending turn" screen is shown.
@@ -774,14 +796,14 @@ private:
 	}
 
 	void enterMode() {
-		size_t seat = _seg % _names.size();
+		size_t seat = seatOf(_seg);
 		_ei = _mi = 0;
 		if (_seg < _hist.size()) {
 			_mode = Replay;
 			_realtime = false; _skip = false;
 			// Watch the turns played since my own last one (everything if I have not played yet); older history is just fast-forwarded.
 			size_t lastMine = 0; bool had = false;
-			for (size_t k = 0; k < _hist.size(); k++) if (k % _names.size() == (size_t)_my) { lastMine = k; had = true; }
+			for (size_t k = 0; k < _hist.size(); k++) if (seatOf(k) == (size_t)_my) { lastMine = k; had = true; }
 			_watch = _h.watchAll || !had || _seg > lastMine;
 			if (_skipRest && !_h.watchAll) _watch = false;   // "Skip to my turn" was chosen for the moves since my last turn
 			_watchTotal = 0; _watchIdx = 0;   // this move's place among the ones being shown: "1 of 2"
@@ -801,7 +823,11 @@ private:
 			verifyExit(1, "FAILED: every turn replayed, but turn " + std::to_string(_seg + 1) + " is not this seat's");
 		}
 		if ((int)seat == _my && fetch() && _seg < _hist.size()) { enterMode(); return; }   // played meanwhile (while I caught up): replay it
-		if ((int)seat == _my) _skipRest = false;   // my own turn: the next round's moves are shown again (not while waiting for an opponent's move: "Skip to my turn" still holds for it)
+		if ((int)seat == _my) _skipRest = false;
+		if ((int)seat == _my) {   // take-a-turn: my clock, and whether this is the turn that takes me out (stand-in bot)
+			_removal = false;
+			if (!_h.live) { NetReply g = _net.game(_gid); if (g.ok) _removal = g.json["seats"][seat]["forfeit"].boolean(); }
+		}   // my own turn: the next round's moves are shown again (not while waiting for an opponent's move: "Skip to my turn" still holds for it)
 		if ((int)seat == _my && loadPartial()) {
 			_mode = Resume;
 			_watch = false; _realtime = false; _liveWatch = false;
@@ -846,9 +872,23 @@ private:
 	}
 
 	void waitForTurns() {
-		std::string who = _names[_seg % _names.size()];
-		std::string line = "Waiting for " + who + " ...";
-		uint64_t last = 0;
+		std::string who = _names[seatOf(_seg)];
+		uint64_t last = 0, lastGame = 0;
+		bool meOut = false;   // my own clock ran out: I only watch the others now
+		auto waiting = [&]() {   // with the time left on their clock, in a take-a-turn game
+			return (meOut ? "Your time ran out: you are out of this game. " : "") + std::string("Waiting for ") + who + " ...";   // (the clocks: on the game list, not here)
+		};
+		Json over;   // the game, once a clock running out has ended it
+		auto clockFetch = [&]() {
+			NetReply g = _net.game(_gid);
+			if (g.ok) {
+				if (g.json["status"].str() == "done" && !g.json["ended_by_forfeit"].isNull()) over = g.json;
+				meOut = g.json["seats"][(size_t)std::max(0, _my)]["forfeit"].boolean();
+			}
+			lastGame = SDL_GetTicks64();
+		};
+		if (!_h.live) clockFetch();
+		std::string line = waiting();
 		bool leave = false;
 		// The game's clock stands still here, so the music would hang on its last notes: silent until play resumes.
 		if (_h.mute) _h.mute(true);
@@ -865,11 +905,34 @@ private:
 			last = now;
 			if (!fetch()) { line = "No connection: still trying ..."; return 1; }
 			if (_hist.size() > _seg) return 2;
-			line = "Waiting for " + who + " ...";
+			if (!_h.live && now - lastGame >= 10000) clockFetch();
+			if (!over.isNull()) return 2;
+			line = waiting();
 			return 1;
 		});
 		if (_h.mute) _h.mute(false);
+		if (!over.isNull() && _hist.size() <= _seg) forfeitOver(over);
 		if (_hist.size() <= _seg) { (void)leave; throw OnlineLeave(); }
+	}
+
+	// A take-a-turn game a clock ended (server: service._forfeit): who ran out, who won, everyone's goals as they stand.
+	[[noreturn]] void forfeitOver(const Json &g) {
+		const Json &e = g["ended_by_forfeit"];
+		const int out = (int)e["seat"].num(-1), win = (int)e["winner"].num(-1);
+		std::vector<SdlFrontend::Standing> rows;
+		for (size_t i = 0; i < _names.size(); i++) {
+			PInfo pi = readPlayer(i);
+			SdlFrontend::Standing st;
+			st.name = _names[i];
+			st.winner = (int)i == win;
+			st.outOfTime = g["seats"][i]["forfeit"].boolean();
+			for (int k = 0; k < 4; k++) st.pct[k] = !pi.ok ? 0 : pi.goal[k] <= 0 ? 100 : std::min(100, std::max(0, pi.stat[k] * 100 / pi.goal[k]));
+			rows.push_back(st);
+		}
+		LOGI("online %d: game over: seat %d ran out of time, winner seat %d", _gid, out, win);
+		_fe.gameOverScreen(win >= 0 && win < (int)_names.size() ? _names[win] : "NOBODY", std::max(1, (int)_vm->global(372).s()), rows,
+		                   out >= 0 && out < (int)_names.size() ? _names[out] : "A PLAYER");
+		throw OnlineLeave();
 	}
 
 	// While watching, only the stretches around the player's actions play at normal speed; idle time is skipped.

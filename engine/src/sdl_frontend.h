@@ -105,9 +105,10 @@ public:
 	void setComputer(const SkinImage &im, bool smooth);
 	// The online game-over screen: the title logo, Jones leaping (the win scene's figure) and its stars, from the game files.
 	void setGameOverArt(const SkinImage &logo, const SkinImage &jones, const SkinImage stars[5]);
-	struct Standing { std::string name; int pct[4] = {0, 0, 0, 0}; bool winner = false; };
+	struct Standing { std::string name; int pct[4] = {0, 0, 0, 0}; bool winner = false, outOfTime = false; };
 	// GAME OVER, who won, in which week, and every player's goals at the end; until OK (Enter, Esc or a click).
-	void gameOverScreen(const std::string &winner, int week, const std::vector<Standing> &rows);
+	// forfeit: the name of the player whose clock ran out, when that ended the game (take-a-turn).
+	void gameOverScreen(const std::string &winner, int week, const std::vector<Standing> &rows, const std::string &forfeit = "");
 	void sendingScreen(const std::function<bool()> &done, int minMs = 3000, int quietMs = 0);   // quietMs: the game picture stays up this long first (shown only if it takes longer)
 	// Update screens. computerScreen: the store's computer with a word on its monitor (DOWNLOADING, INSTALLING ...),
 	// a line under it, and a progress bar when pct >= 0. step() is called every frame, fills those in and returns
@@ -126,6 +127,8 @@ public:
 	void captureF1(bool on) { _captureF1 = on; }
 	// Local games use the game's own menu bar: Esc and the F-keys go to the game. Online games keep the host's keys.
 	void gameMenu(bool on) { _gameMenu = on; }
+	// Online: true while the turn being played takes a forfeited player out; Ctrl-Z then reaches the game (its Delete Current Player).
+	void removalKey(std::function<bool()> f) { _removalKey = std::move(f); }
 	void setPromptLog(std::function<std::vector<std::string>()> f) { _promptLog = std::move(f); }   // lines shown above the typing box of the next prompt (the chat log), refreshed every frame
 	void joystick(bool on) { _joyOn = on; }   // gamepad events for the game (replay rules 4; older online games get none)
 	void chatKeys(bool on) { _chatKeys = on; if (!on) closeChat(); }   // online games: Enter opens the chat box (hotkey 2), F2 the chat log (hotkey 3)
@@ -205,6 +208,7 @@ private:
 	int _goLogoW = 0, _goLogoH = 0, _goJonesW = 0, _goJonesH = 0, _goStarW = 0, _goStarH = 0;
 	int _compW = 0, _compH = 0;
 	bool _captureF1 = false, _gameMenu = false, _escGame = false, _chatKeys = false;
+	std::function<bool()> _removalKey;
 	bool _gameStyle = false, _compact = false;
 	// Gamepad, read as joystick.drv reads a PC joystick: one event per change, buttons before the stick.
 	struct _SDL_GameController *_pad = nullptr;

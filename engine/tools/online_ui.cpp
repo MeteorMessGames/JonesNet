@@ -54,6 +54,14 @@ std::vector<int> seatAvatars(const Json &seats) {
 	return out;
 }
 
+// A chess clock as the game page shows it: "6d 14h", "5h 12m", "12m".
+static std::string clockLeft(long s) {
+	const long d = s / 86400, h = s % 86400 / 3600, m = s % 3600 / 60;
+	if (d > 0) return std::to_string(d) + "d " + std::to_string(h) + "h";
+	if (h > 0) return std::to_string(h) + "h " + std::to_string(m) + "m";
+	return std::to_string(std::max(0L, m)) + "m";
+}
+
 int reconnectOffer(SdlFrontend &fe, const Json &view, const std::function<NetReply()> &fetch) {
 	Json g = view;
 	uint64_t fetched = SDL_GetTicks64(), lastTry = fetched;
@@ -188,7 +196,10 @@ void onlineMenu(SdlFrontend &fe, OnlineSession &s, const std::function<void()> &
 				std::vector<int> av = seatAvatars(g["seats"]);
 				for (size_t i = 0; i < players; i++) {
 					const Json &p = g["seats"][i];
-					MenuRow c{p["name"].str(), p["ready"].boolean() ? "ready" : (p["online"].boolean() ? (live ? "not ready" : "") : "away"), false, av[i]};
+					std::string right = p["ready"].boolean() ? "ready" : (p["online"].boolean() ? (live ? "not ready" : "") : "away");
+					if (!live && st != "lobby" && p["forfeit"].boolean()) right = "out of time";   // take-a-turn chess clock
+					else if (!live && st == "active" && p["clock_left"].num(-1) >= 0) right = clockLeft((long)p["clock_left"].num()) + " left";
+					MenuRow c{p["name"].str(), right, false, av[i]};
 					r.push_back(c); a.push_back(nullptr);
 				}
 			}
@@ -264,8 +275,12 @@ void onlineMenu(SdlFrontend &fe, OnlineSession &s, const std::function<void()> &
 			for (size_t i = 0; i < games.size(); i++) {
 				const Json &g = games[i];
 				std::string host = g["seats"][(size_t)0]["name"].str();
-				item(r, a, host + (g["mode"].str() == "live" ? "  live" : "  turns"),
-				     std::to_string(g["seats"].size()) + "/" + std::to_string(g["max_players"].num()) + " " + g["status"].str(), true, [&, i](int) {
+				std::string right = std::to_string(g["seats"].size()) + "/" + std::to_string(g["max_players"].num()) + " " + g["status"].str();
+				const Json &me = g["seats"][(size_t)std::max(0, (int)g["my_seat"].num(-1))];   // take-a-turn: my chess clock, for the whole game
+				if (!open && g["my_seat"].num(-1) >= 0 && g["status"].str() == "active" && me["forfeit"].boolean()) right = "out of time";
+				else if (!open && g["my_seat"].num(-1) >= 0 && g["status"].str() == "active" && me["clock_left"].num(-1) >= 0)
+					right = clockLeft((long)me["clock_left"].num()) + " left" + (g["turn_seat"].num(-1) == g["my_seat"].num(-1) ? ", your turn" : "");
+				item(r, a, host + (g["mode"].str() == "live" ? "  live" : "  turns"), right, true, [&, i](int) {
 					int gid = games[i]["id"].num();
 					if (open) { NetReply j = net.join(gid); if (!j.ok) { status = j.message; return false; } }
 					chosen = gid;

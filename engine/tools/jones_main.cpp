@@ -407,6 +407,14 @@ int main(int argc, char **argv) {
 			int r = reconnectOffer(fe, v, nullptr);
 			LOGI("test reconnect screen: button %d", r);
 		}
+#ifdef JONES_TEST_BUILD
+		if (getenv("JONES_TEST_FORFEIT")) {   // test: the game over screen of a take-a-turn game a forfeit ended (sample standings)
+			std::vector<SdlFrontend::Standing> rows(2);
+			rows[0].name = "SAM"; rows[0].winner = true; rows[0].pct[0] = 64; rows[0].pct[1] = 80; rows[0].pct[2] = 50; rows[0].pct[3] = 100;
+			rows[1].name = "JOE"; rows[1].outOfTime = true;
+			fe.gameOverScreen("SAM", 23, rows, "JOE");
+		}
+#endif
 		if (!startScreensDone) {   // once per run, before the game: What's new after an update, then the offer of a newer version
 			startScreensDone = true;
 			if (updatedFrom || (hadConfig && cfg.lastSeen < JONES_BUILD)) {
@@ -724,6 +732,7 @@ int main(int argc, char **argv) {
 			gfx = std::make_unique<Graphics>(rm);
 			gfx->setFrontend(&fe);
 			gfx->smooth = cfg.smooth != 0;
+			fe.removalKey(nullptr);
 			fe.gameMenu(true);                         // local games: the F-keys and Ctrl shortcuts belong to the game's own menu bar (Esc stays the host's settings menu)
 			vm = std::make_unique<Vm>(rm);
 			vm->compatRev = JONES_REPLAY_REV;   // local games: the newest rules (online games set their own below)
@@ -902,6 +911,8 @@ int main(int argc, char **argv) {
 						fe.chatKeys(true);   // Enter writes a chat message, F2 shows the log
 						fe.gameMenu(false);   // online: the input log cannot hold a modal menu; Esc and the F-keys stay the host's
 						gfx->barAllowed = [&]() { return turnPlay && turnPlay->live(); };
+						gfx->removalTurn = [&]() { return turnPlay && turnPlay->removalTurn(); };
+						fe.removalKey([&]() { return turnPlay && turnPlay->removalTurn(); });
 						gfx->soundHold = [&](bool on) { snd.hostPause(on); };
 						gfx->barAction = [&](int code) {   // the game's menu bar, online: only host screens, never anything the input log would have to hold
 							if (code == 257) showNotice(fe, "ABOUT", "Jones in the Fast Lane\nan SCI interpreter port with online play");

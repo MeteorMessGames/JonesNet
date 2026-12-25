@@ -389,13 +389,13 @@ int main(int argc, char **argv) {
 			catch (const RestartGameRequested &) { printf("game restarts itself\n"); restartSegment = vm->memorySegment; restarting = true; restoreFile.clear(); run = true; }
 		}
 	} catch (const QuitRig &) {
+	} catch (const KernelMissing &k) {   // before VmError, which it derives from
+		printf("stopped at unimplemented kernel %s\n", k.name.c_str());
+		return 3;
 	} catch (const VmError &e) {
 		printf("VM error: %s\n", e.what());
 		LOGE("VM error: %s", e.what());
 		return 1;
-	} catch (const KernelMissing &k) {
-		printf("stopped at unimplemented kernel %s\n", k.name.c_str());
-		return 3;
 	}
 	return 0;
 }

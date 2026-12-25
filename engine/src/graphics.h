@@ -78,6 +78,7 @@ public:
 	bool menuBar = true;                                // the game's own top menu bar (Esc / click at the top / F-key shortcuts); off in online games, whose input log can't contain a modal menu
 	std::function<void(int)> barAction;                 // online games: the bar is drawn from real input only and its choices run host screens (code in, nothing goes to the game)
 	std::function<bool()> barAllowed;                  // ... and only while it is your own live turn
+	std::function<bool()> removalTurn;                 // online: the turn that takes a forfeited player out, where the game's own Ctrl-Z (Delete Current Player) works
 	std::function<void(bool)> soundHold;                // the game's clock stands still on a host screen: fade the sound out (true) and back in (false)
 	std::function<void()> hostMenu;                     // adds a "Settings" menu to the bar that opens the host's settings
 	std::function<bool()> needsRedraw;                  // polled from GetEvent: true when something drawn by toast changed on a still screen

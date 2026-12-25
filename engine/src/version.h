@@ -13,15 +13,17 @@
 #define JONES_VERSION_PATCH 7
 #endif
 #ifndef JONES_VERSION_TWEAK
-#define JONES_VERSION_TWEAK 5   // fourth part, 0-9 (0 = not shown: "0.7.7"); from 0.7.7.1 on, see JONES_BUILD
+#define JONES_VERSION_TWEAK 6   // fourth part, 0-9 (0 = not shown: "0.7.7"); from 0.7.7.1 on, see JONES_BUILD
 #endif
-#define JONES_REPLAY_REV 6   // 2: DrawPic shows the picture at the next Animate with its transition (the clock runs on through it)
+#define JONES_REPLAY_REV 7   // 2: DrawPic shows the picture at the next Animate with its transition (the clock runs on through it)
                              // 3: TextSize measures as the interpreter (192 when no width, a given width kept)
                              // 4: Format as the interpreter (%= centres, %s of a text resource number)
                              // 5: DisposeScript: the next load starts the script afresh, and it returns the value before it
                              // 6: as the CD interpreter: DoSound stop / dispose end the sound (signal -1, handle 0), pause
                              //    counts (two pauses need two resumes), Palette find-colour searches only the entries in use
                              //    by the sum of the colour differences, the last of equal ones winning
+                             // 7: take-a-turn chess clock: a turn may take a forfeited player out (the game's Ctrl-Z let
+                             //    through in it) and the turn order then skips that seat
 
 #define JONES_STR2(x) #x
 #define JONES_STR(x) JONES_STR2(x)

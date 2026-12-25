@@ -130,7 +130,7 @@ void SdlFrontend::setGameOverArt(const SkinImage &logo, const SkinImage &jones, 
 	_goStarW = stars[0].w; _goStarH = stars[0].h;
 }
 
-void SdlFrontend::gameOverScreen(const std::string &winner, int week, const std::vector<Standing> &rows) {
+void SdlFrontend::gameOverScreen(const std::string &winner, int week, const std::vector<Standing> &rows, const std::string &forfeit) {
 	const int W = 640, H = 480;
 	int prevW = 0, prevH = 0;
 	currentLogical(prevW, prevH);
@@ -178,7 +178,7 @@ void SdlFrontend::gameOverScreen(const std::string &winner, int week, const std:
 		int y = logoY + logoH + 26;
 		const std::string head = winner + " WINS!";
 		centerText(_ren, 320, y, head, textW(head, 4) <= P.w - 40 ? 4 : 3, kInk); y += 40;
-		const std::string sub = "ALL FOUR GOALS REACHED IN WEEK " + std::to_string(week);
+		const std::string sub = forfeit.empty() ? "ALL FOUR GOALS REACHED IN WEEK " + std::to_string(week) : forfeit + " RAN OUT OF TIME IN WEEK " + std::to_string(week);
 		centerText(_ren, 320, y, sub, 2, kGrey); y += 30;
 		const int x0 = 52, colX = x0 + 190, colW = 96;
 		fill(_ren, SDL_Rect{x0 - 10, y - 8, W - 2 * x0 + 20, 32 + 20 * (int)rows.size()}, kCard);
@@ -190,7 +190,8 @@ void SdlFrontend::gameOverScreen(const std::string &winner, int week, const std:
 			const SDL_Color c = rows[r].winner ? kGreen : kInk;
 			std::string n = rows[r].name.substr(0, 14);
 			boldText(_ren, x0, yy, n, 2, c);
-			for (int i = 0; i < 4; i++) boldText(_ren, colX + i * colW, yy, std::to_string(rows[r].pct[i]) + "%", 2, c);
+			if (rows[r].outOfTime) boldText(_ren, colX, yy, "OUT OF TIME", 2, kGrey);   // forfeited: no standing
+			else for (int i = 0; i < 4; i++) boldText(_ren, colX + i * colW, yy, std::to_string(rows[r].pct[i]) + "%", 2, c);
 		}
 		SDL_Color tc = tealButton(_ren, ok, true);
 		centerText(_ren, ok.x + ok.w / 2, ok.y + 11, "OK", 2, tc);
@@ -1348,6 +1349,9 @@ void SdlFrontend::pump() {
 			if (_hotkey && _chatKeys && ev.key.keysym.sym == SDLK_F2) { _hotkey(3); break; }                                              // F2 = chat log
 			if (_hotkey && ev.key.keysym.sym == SDLK_F12) { _hotkey(6); break; }   // F12 always opens the settings
 			if (_hotkey && !_escGame && ev.key.keysym.sym == SDLK_ESCAPE) { _hotkey(6); break; }   // Esc opens the settings menu (it closes the game's menu bar while that is open)
+			if (!_gameMenu && _removalKey && (ev.key.keysym.mod & KMOD_CTRL) && ev.key.keysym.sym == SDLK_z && _removalKey()) {   // online, the removal turn only
+				e.type = 4; e.message = 26; e.x = _mx; e.y = _my; _queue.push_back(e); break;
+			}
 			if (_gameMenu && (ev.key.keysym.mod & KMOD_CTRL) && ev.key.keysym.sym >= SDLK_a && ev.key.keysym.sym <= SDLK_z) {   // Ctrl-letter shortcuts of the game's menus
 				e.type = 4; e.message = ev.key.keysym.sym - SDLK_a + 1; e.x = _mx; e.y = _my; _queue.push_back(e); break;
 			}
