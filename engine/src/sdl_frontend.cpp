@@ -631,10 +631,34 @@ void SdlFrontend::menu(const std::string &title, const std::function<void(std::v
 	SystemCursor cursorShown;
 	std::vector<MenuRow> rows;
 	std::vector<int> vis, cards;   // vis: display position -> row index (player cards are not list rows in game style)
+	std::vector<int> orig;         // row index -> the build function's own row number (wrapped text adds rows)
 	auto rebuild = [&]() {
-		rows.clear(); vis.clear(); cards.clear();
+		rows.clear(); vis.clear(); cards.clear(); orig.clear();
 		_compact = false;   // the build function asks for the compact dialog each time
 		build(rows);
+		for (int i = 0; i < (int)rows.size(); i++) orig.push_back(i);
+		// A long line of plain text (an error message, say) is wrapped at spaces onto rows of its own, not cut off at the
+		// panel's edge (2026-12-25: "CANNOT REACH THE SERVER (COULDN'T CONNECT TO" lost its end).
+		for (int i = 0; i < (int)rows.size(); i++) {
+			MenuRow &r = rows[i];
+			const int room = 520;   // the panel's text width at the smaller size
+			if (r.selectable || r.avatar >= 0 || r.meter >= 0 || !r.value.empty() || textW(r.label, 2) <= room) continue;
+			std::string line, rest = r.label;
+			std::vector<std::string> parts;
+			while (!rest.empty() && textW(rest, 2) > room) {
+				size_t cut = rest.rfind(' ', room / 12);
+				if (cut == std::string::npos || cut == 0) cut = room / 12;
+				parts.push_back(rest.substr(0, cut));
+				rest = rest.substr(rest[cut] == ' ' ? cut + 1 : cut);
+			}
+			parts.push_back(rest);
+			r.label = parts[0];
+			for (size_t k = 1; k < parts.size(); k++) {
+				rows.insert(rows.begin() + i + (int)k, MenuRow{parts[k], "", false});
+				orig.insert(orig.begin() + i + (int)k, orig[i]);
+			}
+			i += (int)parts.size() - 1;
+		}
 		for (int i = 0; i < (int)rows.size(); i++) (gs && rows[i].avatar >= 0 && !rows[i].selectable ? cards : vis).push_back(i);
 	};
 	rebuild();
@@ -756,7 +780,7 @@ void SdlFrontend::menu(const std::string &title, const std::function<void(std::v
 		} else holdDir = 0;
 		if (dragRow >= 0 && dragPct >= 0 && dragRow < (int)vis.size()) { delta = dragPct - rows[vis[dragRow]].meter; dragPct = -1; if (delta != 0) clicked = dragRow; }
 		if (dragEnding) { dragRow = -1; dragEnding = false; }
-		if (clicked >= 0 && clicked < (int)vis.size() && act(vis[clicked], delta)) done = true;
+		if (clicked >= 0 && clicked < (int)vis.size() && act(orig[vis[clicked]], delta)) done = true;
 		if (clicked >= 0) hostLogical(W, H);   // display changes reset the logical size
 		if (clicked >= 0 && !done) { rebuild(); if (sel >= (int)vis.size()) sel = 0; }
 		int visible = std::min((int)vis.size(), maxVisible);

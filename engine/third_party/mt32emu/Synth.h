@@ -235,6 +235,7 @@ private:
 	void readMemoryRegion(const MemoryRegion *region, Bit32u addr, Bit32u len, Bit8u *data);
 
 	bool loadControlROM(const ROMImage &controlROMImage);
+	bool openImpl(const ROMImage *controlROMImage, const ROMImage *pcmROMImage, const Bit8u *syntheticControl, const Bit16s *syntheticPCM, Bit32u usePartialCount, AnalogOutputMode analogOutputMode);
 	bool loadPCMROM(const ROMImage &pcmROMImage);
 
 	bool initPCMList(Bit16u mapAddress, Bit16u count);
@@ -341,6 +342,10 @@ public:
 
 	// Overloaded method which opens the synth with default partial count.
 	MT32EMU_EXPORT bool open(const ROMImage &controlROMImage, const ROMImage &pcmROMImage, AnalogOutputMode analogOutputMode);
+	// Jones: opens with a control image and PCM data the program made itself (no ROM files): the layout of
+	// SYNTHETIC_CONTROL_MAP, the old MT-32's behaviour, and pcmSamples (log format, as decoded from a PCM ROM) of
+	// 256K samples. See README.jones.txt.
+	MT32EMU_EXPORT bool openSynthetic(const Bit8u *controlImage, const Bit16s *pcmSamples, AnalogOutputMode analogOutputMode = AnalogOutputMode_COARSE);
 
 	// Closes the MT-32 and deallocates any memory used by the synthesizer
 	MT32EMU_EXPORT void close();

@@ -11,6 +11,14 @@ int main(int argc, char **argv) {
 	ResourceManager rm;
 	if (!rm.open(argv[1])) { fprintf(stderr, "%s\n", rm.error().c_str()); return 1; }
 	SoundSystem sys(rm);
+	// JONES_GM_TUNE="patch:prog:shift:gain,...": GM instrument choices to try (see timbrematch)
+	if (const char *t = getenv("JONES_GM_TUNE"))
+		for (const char *q = t; *q;) {
+			int pa, pr, sh; float g; int n = 0;
+			if (sscanf(q, "%d:%d:%d:%f%n", &pa, &pr, &sh, &g, &n) == 4) sys.setGmTune(pa, pr, sh, g);
+			q += n ? n : 1;
+			if (*q == ',') q++;
+		}
 	std::string used = sys.selectMusic(argv[3]);
 	printf("device %s, soundfont %s\n", used.c_str(), sys.soundfontInUse().c_str());
 	sys.masterVolume(getenv("JONES_MASTER") ? atoi(getenv("JONES_MASTER")) : 15);   // the game sets 12

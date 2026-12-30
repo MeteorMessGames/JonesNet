@@ -123,6 +123,10 @@ static const ControlROMMap ControlROMMaps[] = {
 	// (Note that old MT-32 ROMs actually have 86 entries for rhythmTemp)
 };
 
+// Jones: the layout of the control image Synth::openSynthetic takes (written by the program, no ROM data).
+static const ControlROMMap SyntheticControlMap =
+	{"ctrl_jones_synthetic", OLD_MT32_LATER, 0x0000, 128, 0x0200, 0x0000, false, 0x0280, 0x0000, false, 0x0300, 30, 0x0400, 85, 0x0600, 0x0610, 0x0620, 0x0630, 0x0640, 0x0660, 0x0680, 0x0800, 19, 0x0A00, 0x0A20};
+
 static const ControlROMMap *getControlROMMap(const char *shortName) {
 	for (unsigned int i = 0; i < sizeof(ControlROMMaps) / sizeof(ControlROMMaps[0]); i++) {
 		if (strcmp(shortName, ControlROMMaps[i].shortName) == 0) {
@@ -769,6 +773,14 @@ bool Synth::open(const ROMImage &controlROMImage, const ROMImage &pcmROMImage, A
 }
 
 bool Synth::open(const ROMImage &controlROMImage, const ROMImage &pcmROMImage, Bit32u usePartialCount, AnalogOutputMode analogOutputMode) {
+	return openImpl(&controlROMImage, &pcmROMImage, NULL, NULL, usePartialCount, analogOutputMode);
+}
+
+bool Synth::openSynthetic(const Bit8u *controlImage, const Bit16s *pcmSamples, AnalogOutputMode analogOutputMode) {
+	return openImpl(NULL, NULL, controlImage, pcmSamples, DEFAULT_MAX_PARTIALS, analogOutputMode);
+}
+
+bool Synth::openImpl(const ROMImage *controlROMImage, const ROMImage *pcmROMImage, const Bit8u *syntheticControl, const Bit16s *syntheticPCM, Bit32u usePartialCount, AnalogOutputMode analogOutputMode) {
 	if (opened) {
 		return false;
 	}
@@ -782,7 +794,11 @@ bool Synth::open(const ROMImage &controlROMImage, const ROMImage &pcmROMImage, B
 #if MT32EMU_MONITOR_INIT
 	printDebug("Loading Control ROM");
 #endif
-	if (!loadControlROM(controlROMImage)) {
+	if (syntheticControl != NULL) {
+		memcpy(controlROMData, syntheticControl, CONTROL_ROM_SIZE);
+		controlROMMap = &SyntheticControlMap;
+		controlROMFeatures = &controlROMMap->featureSet;
+	} else if (!loadControlROM(*controlROMImage)) {
 		printDebug("Init Error - Missing or invalid Control ROM image");
 		reportHandler->onErrorControlROM();
 		dispose();
@@ -800,7 +816,9 @@ bool Synth::open(const ROMImage &controlROMImage, const ROMImage &pcmROMImage, B
 #if MT32EMU_MONITOR_INIT
 	printDebug("Loading PCM ROM");
 #endif
-	if (!loadPCMROM(pcmROMImage)) {
+	if (syntheticPCM != NULL) {
+		memcpy(pcmROMData, syntheticPCM, pcmROMSize * sizeof(Bit16s));
+	} else if (!loadPCMROM(*pcmROMImage)) {
 		printDebug("Init Error - Missing PCM ROM image");
 		reportHandler->onErrorPCMROM();
 		dispose();

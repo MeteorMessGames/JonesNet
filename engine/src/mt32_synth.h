@@ -16,4 +16,9 @@ Mt32Roms findMt32Roms(const std::vector<std::string> &dirs);
 // patch: patch.001, the game's MT-32 bank. Returns nullptr if the ROMs cannot be loaded.
 std::unique_ptr<Synth> makeMt32Synth(const Mt32Roms &roms, const std::vector<uint8_t> &patch);
 
+// Without ROM files: Munt's synthesis with a control image the program writes and stand-in samples for the waves the
+// game's own timbres use. samples: mono at 32 kHz, -1..1; pitch: the wave table's pitch value (4096 per octave,
+// 20480 = the wave's own speed at key 60). Only the game's uploaded timbres sound; the module's built-in ones are blank.
+std::unique_ptr<Synth> makeMt32SynthNoRom(const std::vector<Mt32Wave> &waves, const std::vector<Mt32Timbre> &timbres, const std::vector<uint8_t> &patch);
+
 } // namespace jones

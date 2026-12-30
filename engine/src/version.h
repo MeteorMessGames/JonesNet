@@ -15,7 +15,7 @@
 #ifndef JONES_VERSION_TWEAK
 #define JONES_VERSION_TWEAK 6   // fourth part, 0-9 (0 = not shown: "0.7.7"); from 0.7.7.1 on, see JONES_BUILD
 #endif
-#define JONES_REPLAY_REV 7   // 2: DrawPic shows the picture at the next Animate with its transition (the clock runs on through it)
+#define JONES_REPLAY_REV 8   // 2: DrawPic shows the picture at the next Animate with its transition (the clock runs on through it)
                              // 3: TextSize measures as the interpreter (192 when no width, a given width kept)
                              // 4: Format as the interpreter (%= centres, %s of a text resource number)
                              // 5: DisposeScript: the next load starts the script afresh, and it returns the value before it
@@ -24,6 +24,8 @@
                              //    by the sum of the colour differences, the last of equal ones winning
                              // 7: take-a-turn chess clock: a turn may take a forfeited player out (the game's Ctrl-Z let
                              //    through in it) and the turn order then skips that seat
+                             // 8: the timeline's seed (Random and the start time) is the random one the server picked for the
+                             //    game, not one made from the game id
 
 #define JONES_STR2(x) #x
 #define JONES_STR(x) JONES_STR2(x)

@@ -5,6 +5,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <fstream>
 #include <map>
 
@@ -92,6 +93,15 @@ public:
 		return true;
 	}
 
+	// No ROM files: the program's own control image and samples (see syntheticImage).
+	bool openSynthetic(const std::vector<uint8_t> &image, const std::vector<int16_t> &pcm, const std::vector<uint8_t> &patch) {
+		if (!_synth.openSynthetic(image.data(), (const MT32Emu::Bit16s *)pcm.data(), MT32Emu::AnalogOutputMode_COARSE)) return false;
+		_synth.setMIDIDelayMode(MT32Emu::MIDIDelayMode_IMMEDIATE);
+		_conv = new MT32Emu::SampleRateConverter(_synth, kSampleRate, MT32Emu::SamplerateConversionQuality_GOOD);
+		upload(patch);
+		return true;
+	}
+
 	void program(int ch, int prog) override {
 		State &st = _state[ch];
 		st.program = prog & 127;
@@ -164,6 +174,19 @@ public:
 		_reverbNow = n;
 		dataSet(_synth, 0x100001, _reverb[n], 3, true);
 		LOGI("MT-32: reverb setting %d (mode %d, time %d, level %d)", n, _reverb[n][0], _reverb[n][1], _reverb[n][2]);
+	}
+	bool reverbState(int &mode, int &time, int &level, bool &mt32Model) override {
+		if (!_synth.isReverbEnabled()) return false;
+		MT32Emu::Bit8u r[3] = {};
+		_synth.readMemory(0x10 << 14 | 1, 3, r);   // address 10 00 01 (7-bit bytes)
+		mode = r[0] & 3; time = r[1] & 7; level = r[2] & 7; mt32Model = _synth.isMT32ReverbCompatibilityMode();
+		return true;
+	}
+	int reverbSwitch(int prog, int key) override {
+		MT32Emu::Bit8u r = 1;
+		if (prog >= 0) { const int a = (prog & 127) * 8 + 6; _synth.readMemory(0x05 << 14 | (a >> 7) << 7 | (a & 127), 1, &r); }
+		else if (key >= 24 && key < 88) { const int a = 0x10 + (key - 24) * 4 + 3; _synth.readMemory(0x03 << 14 | (1 + (a >> 7)) << 7 | (a & 127), 1, &r); }
+		return r ? 1 : 0;
 	}
 	// mt32.drv reports 32 voices (the module's partials), so the interpreter shares channels out with controller 75.
 	int hardwareVoices() const override { return 32; }
@@ -331,6 +354,72 @@ Mt32Roms findMt32Roms(const std::vector<std::string> &dirs) {
 		}
 	}
 	return {};
+}
+
+// The control image Munt's openSynthetic takes (its SyntheticControlMap layout), written here from the MT-32's published
+// MIDI implementation, not from a ROM: no built-in timbres (blank ones; the game uploads its own), the factory
+// partial reserve, pans and programs, no parameter limits (the game's data is in range), and a wave table for `waves`.
+// pcm: 256K samples in Munt's log format, the waves at 2K-sample boundaries.
+static void syntheticImage(const std::vector<Mt32Wave> &waves, const std::vector<Mt32Timbre> &timbres, std::vector<uint8_t> &img, std::vector<int16_t> &pcm) {
+	img.assign(65536, 0);
+	pcm.assign(256 * 1024, 0);
+	const int kBlank = 0x1000;   // a blank timbre: every partial muted
+	for (int i = 0; i < 128; i++) {   // timbre banks A and B (0x0200, 0x0280): all the blank timbre
+		img[0x200 + 2 * (i & 63) + (i >= 64 ? 0x80 : 0)] = kBlank & 0xff;
+		img[0x200 + 2 * (i & 63) + (i >= 64 ? 0x80 : 0) + 1] = kBlank >> 8;
+	}
+	for (int i = 0; i < 30; i++) { img[0x300 + 2 * i] = kBlank & 0xff; img[0x300 + 2 * i + 1] = kBlank >> 8; }   // rhythm bank
+	// Our own timbres in place of built-in ones (0-63 bank A, 64-127 bank B, 128-157 rhythm R01-R30), 256 bytes apart
+	// from 0x1100.
+	for (size_t t = 0; t < timbres.size() && t < 200; t++) {
+		const Mt32Timbre &tb = timbres[t];
+		if (tb.index < 0 || tb.index >= 128 + 30 || tb.data.size() != 246) continue;
+		const int at = 0x1100 + 256 * (int)t;
+		std::copy(tb.data.begin(), tb.data.end(), &img[at]);
+		const int m = tb.index >= 128 ? 0x300 + 2 * (tb.index - 128)   // rhythm timbres R01..R30
+		                              : 0x200 + 2 * (tb.index & 63) + (tb.index >= 64 ? 0x80 : 0);
+		img[m] = at & 0xff;
+		img[m + 1] = at >> 8;
+	}
+	for (int k = 0; k < 85; k++) { img[0x400 + 4 * k] = 0; img[0x400 + 4 * k + 1] = 0; img[0x400 + 4 * k + 2] = 7; img[0x400 + 4 * k + 3] = 1; }
+	static const uint8_t kReserve[9] = {3, 10, 6, 4, 3, 0, 0, 0, 6};
+	std::copy(kReserve, kReserve + 9, &img[0x600]);
+	for (int i = 0; i < 8; i++) { img[0x610 + i] = 7; img[0x620 + i] = (uint8_t)i; }
+	std::fill(&img[0x630], &img[0x6c8], 127);   // rhythm, patch, system and timbre limits: none below the MIDI range
+	const char *msg = "  Jones LA synth    ";
+	std::copy(msg, msg + 20, &img[0xa00]);
+	std::copy(msg, msg + 20, &img[0xa20]);
+	// Wave table (0x0000): position in 2K-sample blocks, length 2K << n, loop flag, pitch. Unused waves: a silent block.
+	const int silent = 127;   // the last 2K block (of 128) stays zero
+	for (int i = 0; i < 128; i++) { img[4 * i] = silent; img[4 * i + 1] = 0x01; img[4 * i + 2] = 0; img[4 * i + 3] = 0x50; }
+	int block = 0;
+	for (const Mt32Wave &w : waves) {
+		if (w.number < 0 || w.number > 127 || w.samples.empty()) continue;
+		int exp = 0;
+		while (exp < 7 && (2048u << exp) < w.samples.size()) exp++;
+		const int blocks = 1 << exp;
+		if (block + blocks > silent) { LOGW("MT-32 (no ROM): no room for wave %d", w.number); continue; }
+		for (size_t i = 0; i < w.samples.size() && i < (2048u << exp); i++) {
+			const float a = std::fabs(w.samples[i]);
+			int m = a <= 0 ? 0 : (int)std::lround(32787 + 2048 * std::log2(a));
+			m = std::max(0, std::min(32767, m));
+			pcm[(size_t)block * 2048 + i] = (int16_t)(m | (w.samples[i] < 0 ? 0x8000 : 0));
+		}
+		img[4 * w.number] = (uint8_t)block;
+		img[4 * w.number + 1] = (uint8_t)(exp << 4 | (w.loop ? 0x80 : 0) | 0x01);
+		img[4 * w.number + 2] = (uint8_t)(w.pitch & 0xff);
+		img[4 * w.number + 3] = (uint8_t)(w.pitch >> 8);
+		block += blocks;
+	}
+}
+
+std::unique_ptr<Synth> makeMt32SynthNoRom(const std::vector<Mt32Wave> &waves, const std::vector<Mt32Timbre> &timbres, const std::vector<uint8_t> &patch) {
+	std::vector<uint8_t> img;
+	std::vector<int16_t> pcm;
+	syntheticImage(waves, timbres, img, pcm);
+	auto s = std::make_unique<Mt32Synth>();
+	if (!s->openSynthetic(img, pcm, patch)) return nullptr;
+	return s;
 }
 
 std::unique_ptr<Synth> makeMt32Synth(const Mt32Roms &roms, const std::vector<uint8_t> &patch) {

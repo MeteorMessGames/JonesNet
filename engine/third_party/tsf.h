@@ -1552,7 +1552,7 @@ TSFDEF int tsf_set_max_voices(tsf* f, int max_voices)
 
 TSFDEF int tsf_note_on(tsf* f, int preset_index, int key, float vel)
 {
-	short midiVelocity = (short)(vel * 127);
+	short midiVelocity = (short)(vel > 1.0f ? 127 : vel * 127);   // jones: a level above 1 still picks the top velocity layer
 	unsigned int voicePlayIndex;
 	struct tsf_region *region, *regionEnd;
 

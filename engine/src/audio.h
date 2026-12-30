@@ -34,6 +34,10 @@ public:
 	virtual int hardwareVoices() const { return 0; }
 	// The game's reverb setting (0-10, an entry of the driver's reverb table); only the MT-32 has reverb.
 	virtual void reverb(int) {}
+	// The module's current reverb (MT-32 only): mode 0-3, time 0-7, level 0-7, Munt's MT-32-compatible model or not.
+	virtual bool reverbState(int & /*mode*/, int & /*time*/, int & /*level*/, bool & /*mt32Model*/) { return false; }
+	// MT-32 only: whether a patch (prog >= 0) or a rhythm key (prog < 0) has its reverb switch on (-1: unknown).
+	virtual int reverbSwitch(int /*prog*/, int /*key*/) { return -1; }
 	// The game's master volume (0-15). An output that applies it itself, as mt32.drv does to each channel's volume,
 	// returns true and the mixer leaves its music alone; the others are scaled in the mix.
 	virtual bool masterVolume(int) { return false; }
@@ -52,6 +56,16 @@ struct DeviceDesc {
 };
 
 struct PatchBank;
+
+// A stand-in for one of the MT-32's PCM waves, for Munt without ROM files (mt32_synth.h): samples mono at 32 kHz,
+// -1..1; pitch: the wave table's pitch value (4096 per octave, 20480 = the wave's own speed at key 60).
+struct Mt32Wave { int number; std::vector<float> samples; bool loop; int pitch; };
+// How to make one from a soundfont: the sample the soundfont plays for key/bank/preset, cut and tuned to the
+// MT-32 wave's measured length, loop, loudness and pitch (f60: Hz at key 60, 0 = unpitched: speedPitch as is).
+// A timbre of our own in place of built-in timbre `index` (0-63 group A, 64-127 group B, 128-157 rhythm R01-R30): 246 bytes, the MT-32's
+// timbre layout (14 common bytes, four 58-byte partials).
+struct Mt32Timbre { int index; std::vector<uint8_t> data; };
+struct Mt32WaveSpec { int wave, bank, preset, key; bool loop; int length; float rms, f60; int speedPitch; };
 
 class SoundSystem {
 public:
@@ -154,6 +168,15 @@ public:
 	void setClick(std::vector<int16_t> stereo) { std::lock_guard<std::mutex> lk(_mu); _click = std::move(stereo); _clickPos = _click.size(); }
 	void playClick() { std::lock_guard<std::mutex> lk(_mu); _clickPos = 0; }
 	bool hasClick() { std::lock_guard<std::mutex> lk(_mu); return !_click.empty(); }
+
+	// --- tools (timbrematch) ---
+	// GM output: play MT-32 patch `patch` as GM program prog (-1: the built-in choice), shifted `shift` keys, at `gain`.
+	void setGmTune(int patch, int prog, int shift, float gain);
+	std::string patchInfo(int patch) const;
+	std::unique_ptr<Synth> makeOutput(const std::string &key) { return makeSynth(key); }
+	bool soundfontWave(const Mt32WaveSpec &spec, Mt32Wave &out);
+	std::vector<Mt32Wave> standInWaves();   // all of kMt32StandIns the soundfont can make           // false: no such sample / no soundfont
+	std::unique_ptr<Synth> makeNoRomMt32(const std::vector<Mt32Wave> &waves, const std::vector<Mt32Timbre> &timbres = {});   // Munt without ROMs
 
 	// --- host side (audio thread or offline renderer) ---
 	void render(int16_t *stereo, int frames);

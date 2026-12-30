@@ -1,4 +1,5 @@
 #include "netclient.h"
+#include "version.h"
 #include "log.h"
 #include "http.h"
 #include <cstdlib>
@@ -80,7 +81,8 @@ void NetClient::logout() {
 NetReply NetClient::createGame(const std::string &mode, int maxPlayers, bool friendsOnly) {
 	return call("POST", "/games", "{\"mode\":" + Json::quote(mode) + ",\"max_players\":" + std::to_string(maxPlayers) + (friendsOnly ? ",\"private\":true" : "") + ",\"replay_rev\":" + std::to_string(JONES_REPLAY_REV) + "}");
 }
-NetReply NetClient::versionInfo() { return call("GET", "/version?platform=" JONES_PLATFORM, "", 6000); }
+// The build goes along so the server can count versions in use (only totals are kept, see server/usage.py).
+NetReply NetClient::versionInfo() { return call("GET", std::string("/version?platform=") + JONES_PLATFORM + "&build=" + std::to_string(JONES_BUILD), "", 6000); }
 NetReply NetClient::openGames() { return call("GET", "/games?open=1"); }
 NetReply NetClient::myGames() { return call("GET", "/games"); }
 NetReply NetClient::game(int gid) { return call("GET", "/games/" + std::to_string(gid)); }

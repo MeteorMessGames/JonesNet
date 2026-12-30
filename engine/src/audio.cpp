@@ -6,14 +6,19 @@
 #include "mt32_synth.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <fstream>
+#include <sstream>
 #include <iterator>
 
 #define TSF_IMPLEMENTATION
 #include "../third_party/tsf.h"
+#include "../third_party/mt32emu/mt32emu.h"
+#include "../third_party/mt32emu/BReverbModel.h"
+#include <array>
 
 namespace jones {
 namespace {
@@ -34,12 +39,85 @@ const uint8_t kMt32ToGm[128] = {
 // the custom timbres the game uploads, and the rhythm key map.
 } // namespace
 
+// GM instrument, octave and level per MT-32 patch of the game's patch.001, chosen by tools/timbrematch.cpp and then
+// on the songs themselves to sound closest to the MT-32 through Munt (FluidR3; 2026-12-26: 6.57 -> 5.38 dB from Munt
+// over 13 songs). Used only where the patch still names the timbre it was measured with (group, number).
+struct GmTuned { uint8_t patch, group, number; int8_t prog, shift; float gain; };
+static const GmTuned kGmTuned[] = {
+	{5, 2, 2, 62, 0, 0.87f},
+	{6, 2, 15, 47, 0, 1.03f},
+	{7, 0, 27, 63, 0, 2.04f},
+	{8, 0, 3, 32, 0, 1.05f},
+	{9, 1, 23, 81, 0, 0.45f},
+	{10, 0, 44, 63, 0, 1.43f},
+	{11, 1, 40, 11, 0, 0.53f},
+	{12, 1, 48, 107, 0, 0.81f},
+	{13, 1, 24, 41, 0, 1.19f},
+	{15, 1, 59, 124, -12, 1.19f},
+	{17, 0, 27, 63, 0, 2.07f},
+	{18, 0, 52, 50, 0, 0.48f},
+	{19, 0, 54, 48, 0, 1.41f},
+	{21, 0, 51, 45, 0, 0.38f},
+	{32, 2, 15, 47, 0, 0.88f},
+	{34, 2, 13, 122, 0, 1.61f},
+	{35, 2, 12, 118, 0, 1.15f},
+	{36, 2, 11, 105, 0, 0.25f},
+	{37, 2, 10, 47, -12, 4.00f},
+	{38, 2, 9, 86, 0, 1.29f},
+	{39, 2, 8, 105, 12, 1.11f},
+	{40, 2, 7, 37, 12, 0.25f},
+	{41, 2, 6, 105, 12, 1.73f},
+	{42, 2, 5, 127, 12, 0.39f},
+	{46, 2, 1, 18, 0, 1.43f},
+	{47, 2, 0, 113, -12, 1.79f},
+};
+
+// Stand-ins for the MT-32 PCM waves the game's own timbres use, when there are no ROM files: the soundfont sample
+// for bank/preset/key that, inside the timbre through Munt, comes closest to the module (tools/wavematch.cpp), cut to
+// the wave's length and set to its loop, loudness and pitch as measured on the module (numbers only; no ROM data).
+static const Mt32WaveSpec kMt32StandIns[] = {
+#include "mt32_standins.inc"
+};
+
+// Timbres of our own for the module's built-in timbres the game's music uses, when there are no ROM files: synth
+// partials whose settings an optimiser chose to sound closest to each built-in timbre through Munt
+// (tools/timbrefit.cpp). Index 0-63 group A, 64-127 group B; 246 bytes as hex.
+struct FittedTimbre { int index; const char *hex; };
+static const FittedTimbre kMt32Fitted[] = {
+#include "mt32_fitted.inc"
+};
+
+static std::vector<Mt32Timbre> fittedTimbres() {
+	std::vector<Mt32Timbre> v;
+	// Testing: JONES_FITTED=<file> of "index hex" lines instead of the built-in list.
+	static std::vector<std::string> fileHex;
+	static std::vector<FittedTimbre> fromFile;
+	if (const char *path = getenv("JONES_FITTED"); path && fromFile.empty()) {
+		std::ifstream in(path);
+		int index; std::string hex;
+		while (in >> index >> hex) fileHex.push_back(hex), fromFile.push_back({index, nullptr});
+		for (size_t i = 0; i < fromFile.size(); i++) fromFile[i].hex = fileHex[i].c_str();
+		fromFile.push_back({-1, nullptr});
+	}
+	for (const FittedTimbre &f : fromFile.empty() ? std::vector<FittedTimbre>(std::begin(kMt32Fitted), std::end(kMt32Fitted)) : fromFile) {
+		if (!f.hex || strlen(f.hex) != 492) continue;
+		Mt32Timbre t{f.index, std::vector<uint8_t>(246)};
+		for (int i = 0; i < 246; i++) { char b[3] = {f.hex[2 * i], f.hex[2 * i + 1], 0}; t.data[i] = (uint8_t)strtol(b, nullptr, 16); }
+		v.push_back(std::move(t));
+	}
+	return v;
+}
+
 struct PatchBank {
 	struct Entry { int group = 0, number = 0, keyShift = 24, bender = 12; };
 	Entry patch[128];
 	std::string timbreName[64];
 	int rhythmTimbre[128];          // by MIDI key; 127 = unused
 	bool loaded = false;
+	// The GM instrument, octave and level that sound closest to each MT-32 patch, measured against Munt
+	// (tools/timbrematch.cpp); prog -1 = not measured, the name-based choice below.
+	struct Tune { int prog = -1, shift = 0; float gain = 1.0f; };
+	Tune tune[128];
 
 	PatchBank() { for (int &t : rhythmTimbre) t = 127; }
 
@@ -64,6 +142,11 @@ struct PatchBank {
 				for (int k = 0; k < 64; k++) rhythmTimbre[24 + k] = d[p + 4 * k];
 			}
 		}
+		// Not by default: picked by spectral closeness alone, several are the wrong instrument to the ear (a vibraphone,
+		// saw lead or telephone bell ringing on as a beep where the module plays a short note). JONES_GM_TUNED=1: test.
+		if (getenv("JONES_GM_TUNED"))
+			for (const GmTuned &t : kGmTuned)
+				if (patch[t.patch].group == t.group && patch[t.patch].number == t.number) tune[t.patch] = {t.prog, t.shift, t.gain};
 		loaded = true;
 	}
 
@@ -79,7 +162,7 @@ struct PatchBank {
 		if (has(n, "SlapBass")) return 36;
 		if (has(n, "Toms")) return 117;
 		if (has(n, "Crash")) return 119;
-		if (has(n, "Bell")) return 112;
+		if (has(n, "Bel")) return 112;   // (Bell, TimeClkBel)
 		if (has(n, "Blip")) return 80;
 		if (has(n, "Jackhammer") || has(n, "Hydrolic") || has(n, "JonesDrm")) return 118;
 		if (has(n, "Anvil")) return 113;
@@ -87,17 +170,38 @@ struct PatchBank {
 		return 98;
 	}
 
+	// GM drum key for MT-32 ROM rhythm timbre n (R01 = 0), or 0 past R30.
+	static int romDrum(int n) {
+		// R01 Acou BD, Acou SD, Acou Hi/Mid/Low Tom, Elec SD, Clsd HiHat, OpenHiHat1, Crash Cym, Ride Cym, Rim Shot,
+		// Hand Clap, Cowbell, Mt HiConga, High/Low Conga, Hi/Low Timbale, High/Low Bongo, High/Low Agogo,
+		// Tambourine, Claves, Maracas, Smba Whis L/S, Cabasa, Quijada, OpenHiHat2 (R30)
+		static const uint8_t rom[30] = {35, 38, 50, 47, 43, 40, 42, 46, 49, 51, 37, 39, 56, 62, 63, 64, 65, 66, 60, 61,
+		                                67, 68, 54, 75, 70, 72, 71, 69, 58, 44};
+		return n >= 0 && n < 30 ? rom[n] : 0;
+	}
+
+	// A melodic part whose patch is really a drum (an MT-32 ROM rhythm timbre, or one of the game's drum timbres):
+	// the GM drum key to play its notes on, -1 for the game's toms (pitched: the key picks the tom), 0 = not a drum.
+	// The original moves channel 9 of most tunes onto a melodic part and picks its kick and snare this way (17dd4da).
+	int drumPatch(const Entry &e) const {
+		if (e.group == 3) return romDrum(e.number);
+		if (e.group != 2) return 0;
+		const std::string &n = timbreName[e.number & 63];
+		if (has(n, "JonesDrm")) return 38;
+		if (has(n, "Toms")) return -1;
+		if (has(n, "Crash")) return 49;
+		return 0;
+	}
+
 	// General MIDI percussion key for a key on the MT-32 rhythm channel (0 = silent).
 	int drumKey(int key) const {
+		// The MT-32 rhythm setup's timbre number: 0-63 are the timbres in its memory (the game's own, timbreName),
+		// 64-126 its ROM rhythm timbres R01... (2026-12-26: these two ranges were the wrong way round, so the kick played a
+		// triangle, the snare and hi-hats claves). The game puts every ROM drum on the key GM has for that drum.
 		int t = rhythmTimbre[key & 127];
 		if (t == 127) return 0;
-		if (t < 64) {   // MT-32 ROM rhythm timbres (BD, SD, toms, hats, cymbals, percussion)
-			static const uint8_t rom[64] = {35, 38, 50, 47, 41, 40, 42, 46, 49, 51, 56, 54, 62, 63, 64, 65, 66, 67, 68, 69, 70, 73, 74, 75,
-			                                76, 77, 80, 81, 60, 61, 39, 44, 45, 48, 43, 52, 53, 55, 57, 58, 59, 71, 72, 78, 79, 82, 83, 84,
-			                                85, 86, 87, 35, 38, 50, 47, 41, 40, 42, 46, 49, 51, 56, 54, 62};
-			return rom[t];
-		}
-		const std::string &n = timbreName[(t - 64) & 63];
+		if (t >= 64) { int k = romDrum(t - 64); return k ? k : std::max(35, std::min(81, key & 127)); }
+		const std::string &n = timbreName[t & 63];
 		if (has(n, "Anvil")) return 56;
 		if (has(n, "Blip") || has(n, "Bell")) return 81;
 		if (has(n, "Type")) return 37;
@@ -122,27 +226,130 @@ public:
 	}
 	~TsfSynth() override { tsf_close(_f); }
 	void program(int ch, int prog) override {
+		if ((ch & 15) == 9 && _bank && _bank->loaded) { drumKit(ch); return; }   // the MT-32's rhythm part ignores program changes
 		int gm = prog & 127;
 		int shift = 0;
+		float gain = 1.0f;
+		if ((int)_drumAs.size() <= ch) { _drumAs.resize(ch + 1, 0); _prog.resize(ch + 1, -1); }
+		_drumAs[ch] = 0;
+		_prog[ch] = prog & 127;
 		if (_bank && _bank->loaded) {
 			const PatchBank::Entry &e = _bank->patch[prog & 127];
+			const PatchBank::Tune &t = _bank->tune[prog & 127];
+			_drumAs[ch] = _bank->drumPatch(e);
 			gm = _bank->gmProgram(e);
 			shift = e.keyShift - 24;
+			if (t.prog >= 0 && !_drumAs[ch]) { gm = t.prog; shift += t.shift; gain = t.gain; }
+			else if (mt32Drums && !_drumAs[ch]) gain = mt32Level(prog & 127);
 			tsf_channel_set_pitchrange(_f, ch, (float)std::max(1, std::min(24, e.bender)));
 		}
 		if (ch >= 0 && ch < (int)_shift.size() + 4096) { if ((int)_shift.size() <= ch) _shift.resize(ch + 1, 0); _shift[ch] = shift; }
+		if (ch >= 0) {
+			if ((int)_gain.size() <= ch) { _gain.resize(ch + 1, 1.0f); _baseVol.resize(ch + 1, -1.0f); }
+			if (_gain[ch] != gain) { _gain[ch] = gain; applyVolume(ch); }
+		}
 		tsf_channel_set_presetnumber(_f, ch, gm, (ch & 15) == 9);
 	}
-	void control(int ch, int cc, int val) override { tsf_channel_midi_control(_f, ch, cc, val); }
+	void control(int ch, int cc, int val) override {
+		tsf_channel_midi_control(_f, ch, cc, val);
+		if (cc == 7 || cc == 11 || cc == 39 || cc == 43 || cc == 121) {   // the channel's volume: the patch's level on top
+			if (ch >= 0 && ch < (int)_baseVol.size()) { _baseVol[ch] = tsf_channel_get_volume(_f, ch); applyVolume(ch); }
+		}
+	}
 	void noteOn(int ch, int key, int vel) override {
 		if (vel == 0) { noteOff(ch, key); return; }
-		tsf_channel_note_on(_f, ch, mapKey(ch, key), vel / 127.0f);
+		int dch = ch, k;
+		if (drumAs(ch)) { dch = (ch & ~15) | 9; k = drumNote(ch, key); }
+		else k = mapKey(ch, key);
+		if ((dch & 15) == 9) { drumKit(dch); if (!k) return; }
+		float level = drumLevel(dch, k);
+		if (mt32Drums && (dch & 15) == 9) level *= mt32DrumTrim(drumAs(ch) && ch < (int)_prog.size() ? _prog[ch] : -1, k);
+		tsf_channel_note_on(_f, dch, k, vel / 127.0f * level);
 	}
-	void noteOff(int ch, int key) override { tsf_channel_note_off(_f, ch, mapKey(ch, key)); }
+	void noteOff(int ch, int key) override {
+		if (drumAs(ch)) tsf_channel_note_off(_f, (ch & ~15) | 9, drumNote(ch, key));
+		else tsf_channel_note_off(_f, ch, mapKey(ch, key));
+	}
 	void pitchBend(int ch, int v) override { tsf_channel_set_pitchwheel(_f, ch, v); }
 	void silence(int ch) override { tsf_channel_sounds_off_all(_f, ch); }
 	void render(int16_t *out, int frames) override { tsf_render_short(_f, out, frames, 1); }
 private:
+	// The standard GM kit on a drum channel, once (a channel TinySoundFont has not been told about plays the first
+	// melodic preset). Program changes sent to the MT-32's rhythm part (which ignores them) selected a kit that does not
+	// exist, with a patch's key shift on the drum keys.
+	void drumKit(int ch) {
+		if ((int)_kit.size() <= ch) _kit.resize(ch + 1, false);
+		if (_kit[ch]) return;
+		_kit[ch] = true;
+		if ((int)_shift.size() > ch) _shift[ch] = 0;
+		tsf_channel_set_presetnumber(_f, ch, 0, 1);
+	}
+	int drumAs(int ch) const { return (ch & 15) != 9 && ch < (int)_drumAs.size() ? _drumAs[ch] : 0; }
+	int drumNote(int ch, int key) const {
+		const int d = drumAs(ch);
+		if (d > 0) return d;
+		key += ch < (int)_shift.size() ? _shift[ch] : 0;   // the game's toms: low, low-mid, high-mid, high by pitch
+		return key < 45 ? 41 : key < 50 ? 45 : key < 55 ? 48 : 50;
+	}
+	// The MT-32's hi-hats, tambourine and maracas are much softer next to its other drums than the soundfont's
+	// (measured on the theme's rhythm part, Munt vs FluidR3: +9..15 dB); its kick and snare match.
+	static float drumLevel(int ch, int key) {
+		if ((ch & 15) != 9) return 1.0f;
+		switch (key) {
+		case 42: case 44: case 46: case 54: return 0.25f;   // about -12 dB
+		case 70: return 0.18f;                             // about -15 dB
+		default: return 1.0f;
+		}
+	}
+public:
+	// Beside Munt in the no-ROM MT-32 (HybridSynth, whose filter takes some of the cymbals' brightness): each drum the
+	// game uses at the MT-32's level for it, measured note by note against Munt with the ROMs (tools/noteplay).
+	bool mt32Drums = false;   // standing in for the MT-32 (no ROM files): its drum and instrument levels
+	// Level per patch for the game's own GM choices, matched to the module's mix over the test songs (loudness only:
+	// the instruments stay the game's). Testing: JONES_GM_LEVELS="patch:gain,...".
+	static float mt32Level(int patch) {
+		static float lv[128];
+		static bool init = false;
+		if (!init) {
+			for (float &v : lv) v = 1.0f;
+			static const struct { uint8_t p; float g; } kLevel[] = {
+#include "mt32_gmlevels.inc"
+			};
+			for (const auto &k : kLevel) lv[k.p] = k.g;
+			if (const char *q = getenv("JONES_GM_LEVELS"))
+				for (int pa, n; *q;) {
+					float g; n = 0;
+					if (sscanf(q, "%d:%f%n", &pa, &g, &n) == 2 && pa >= 0 && pa < 128) lv[pa] = g;
+					q += n ? n : 1;
+					if (*q == ',') q++;
+				}
+			init = true;
+		}
+		return lv[patch & 127];
+	}
+	static float mt32DrumTrim(int patch, int key) {
+		switch (patch) {
+		case -1:   // the rhythm part, by GM key
+			switch (key) {
+			case 42: return 2.69f; case 44: case 46: return 4.0f; case 54: return 2.0f; case 70: return 2.11f;
+			default: return 1.0f;
+			}
+		case 1: return 1.41f;
+		case 2: return 2.5f;
+		case 16: return 1.58f;
+		case 20: return 0.68f;
+		default: return 1.0f;
+		}
+	}
+private:
+	std::vector<bool> _kit;
+	std::vector<int> _drumAs, _prog;
+	std::vector<float> _gain;      // the patch's measured level (PatchBank::Tune), on the channel volume
+	std::vector<float> _baseVol;   // the channel volume the game set (-1: TinySoundFont's default, not read yet)
+	void applyVolume(int ch) {
+		if (_baseVol[ch] < 0) _baseVol[ch] = tsf_channel_get_volume(_f, ch);
+		tsf_channel_set_volume(_f, ch, _baseVol[ch] * _gain[ch]);
+	}
 	int mapKey(int ch, int key) const {
 		if (_bank && _bank->loaded) {
 			if ((ch & 15) == 9) { int k = _bank->drumKey(key); return k ? k : 0; }
@@ -153,6 +360,153 @@ private:
 	tsf *_f;
 	std::shared_ptr<PatchBank> _bank;
 	std::vector<int> _shift;
+};
+
+// The soundfont for most patches, and the MT-32's own synthesis (Munt) for the patches in `la`: the game's timbres
+// that Munt can play as the module does. A channel plays on whichever its current patch belongs to.
+class HybridSynth : public Synth {
+public:
+	HybridSynth(std::unique_ptr<Synth> gm, std::unique_ptr<Synth> la, std::vector<bool> laPatch, float laGain)
+	    : _gm(std::move(gm)), _la(std::move(la)), _laPatch(std::move(laPatch)), _laGain(laGain) { _la->masterVolume(15); }
+	void program(int ch, int prog) override {
+		const bool l = prog >= 0 && prog < (int)_laPatch.size() && _laPatch[prog];
+		if ((int)_onLa.size() <= ch) _onLa.resize(ch + 1, false);
+		if (_onLa[ch] != l) (l ? _gm : _la)->silence(ch);
+		_onLa[ch] = l;
+		if (_gmDry && !l) {   // the soundfont side: through the reverb or not, as the patch's reverb switch says
+			if ((ch & 15) == 9) { _gmDry->program(ch, prog); _gm->program(ch, prog); return; }
+			const bool dry = _la->reverbSwitch(prog & 127, 0) == 0;
+			if ((int)_dry.size() <= ch) _dry.resize(ch + 1, false);
+			if (_dry[ch] != dry) (dry ? _gm : _gmDry)->silence(ch);
+			_dry[ch] = dry;
+			(dry ? _gmDry : _gm)->program(ch, prog);
+			return;
+		}
+		(l ? _la : _gm)->program(ch, prog);
+	}
+	// A second soundfont synth for the patches and rhythm keys whose reverb switch is off (with gmReverb).
+	void setDry(std::unique_ptr<Synth> d) {
+		_gmDry = std::move(d);
+		for (int k = 0; k < 128; k++) _dryKey[k] = _la->reverbSwitch(-1, k) == 0;
+	}
+	void control(int ch, int cc, int val) override { _gm->control(ch, cc, val); _la->control(ch, cc, val); if (_gmDry) _gmDry->control(ch, cc, val); }
+	bool rhythmOnLa = false;   // testing (JONES_LA_RHYTHM): the rhythm part through Munt too
+	std::vector<bool> rhythmKeyLa;   // rhythm keys played through Munt (our own rhythm timbres)
+	void noteOn(int ch, int key, int vel) override { at(ch, key).noteOn(ch, key, vel); }
+	void noteOff(int ch, int key) override { at(ch, key).noteOff(ch, key); }
+	void pitchBend(int ch, int v) override { _gm->pitchBend(ch, v); _la->pitchBend(ch, v); if (_gmDry) _gmDry->pitchBend(ch, v); }
+	void silence(int ch) override { _gm->silence(ch); _la->silence(ch); if (_gmDry) _gmDry->silence(ch); }
+	void render(int16_t *out, int frames) override {
+		_gmBuf.assign((size_t)frames * 2, 0);
+		_gm->render(_gmBuf.data(), frames);
+		_buf.assign((size_t)frames * 2, 0);
+		_la->render(_buf.data(), frames);
+		_gmF.resize((size_t)frames * 2);
+		for (int i = 0; i < frames * 2; i++) {
+			float g = _gmBuf[i];
+			for (Biquad &b : _eq[i & 1]) g = b.run(g);
+			_gmF[i] = g;
+		}
+		if (gmReverb && frames > 0) addReverb(frames);
+		if (_gmDry) {
+			_gmBuf.assign((size_t)frames * 2, 0);
+			_gmDry->render(_gmBuf.data(), frames);
+			for (int i = 0; i < frames * 2; i++) {
+				float g = _gmBuf[i];
+				for (Biquad &b : _eqDry[i & 1]) g = b.run(g);
+				_gmF[i] += g;
+			}
+		}
+		for (int i = 0; i < frames * 2; i++)
+			out[i] = (int16_t)std::max(-32768, std::min(32767, (int)std::lround(out[i] + _gmF[i] + _buf[i] * _laGain)));
+	}
+	// The soundfont side through the module's own reverb, as every MT-32 part is (Munt's model, at the module's
+	// 32 kHz, with the mode, time and level the game set on the module).
+	bool gmReverb = false;
+	void addReverb(int frames) {
+		int mode, time, level; bool mt32;
+		if (!_la->reverbState(mode, time, level, mt32)) return;
+		if (!_rv || mode != _rvMode || mt32 != _rvMt32) {
+			_rv.reset(MT32Emu::BReverbModel::createBReverbModel((MT32Emu::ReverbMode)mode, mt32, MT32Emu::RendererType_BIT16S));
+			_rv->open(); _rvMode = mode; _rvMt32 = mt32; _rvTime = -1;
+		}
+		if (time != _rvTime || level != _rvLevel) { _rv->setParameters((MT32Emu::Bit8u)time, (MT32Emu::Bit8u)level); _rvTime = time; _rvLevel = level; }
+		// 44.1 kHz -> 32 kHz (linear: the soundfont side is already low-passed at 10 kHz)
+		constexpr double down = kSampleRate / 32000.0;
+		_inL.clear(); _inR.clear();
+		for (; _dPos < frames - 1; _dPos += down) {
+			const int i = (int)std::floor(_dPos); const float f = (float)(_dPos - i);
+			const float aL = i < 0 ? _dPrev[0] : _gmF[i * 2], bL = _gmF[(i + 1) * 2];
+			const float aR = i < 0 ? _dPrev[1] : _gmF[i * 2 + 1], bR = _gmF[(i + 1) * 2 + 1];
+			_inL.push_back((MT32Emu::Bit16s)std::max(-32768.f, std::min(32767.f, aL + (bL - aL) * f)));
+			_inR.push_back((MT32Emu::Bit16s)std::max(-32768.f, std::min(32767.f, aR + (bR - aR) * f)));
+		}
+		_dPos -= frames; _dPrev[0] = _gmF[(frames - 1) * 2]; _dPrev[1] = _gmF[(frames - 1) * 2 + 1];
+		const size_t n = _inL.size();
+		_wL.resize(n); _wR.resize(n);
+		if (n) _rv->process(_inL.data(), _inR.data(), _wL.data(), _wR.data(), (MT32Emu::Bit32u)n);
+		// 32 kHz -> 44.1 kHz into a queue that holds a few samples of delay
+		constexpr double up = 32000.0 / kSampleRate;
+		for (size_t j = 0; j < n; j++) {
+			for (; _uPos < 1.0; _uPos += up)
+				_wet.push_back({_uPrev[0] + (_wL[j] - _uPrev[0]) * (float)_uPos, _uPrev[1] + (_wR[j] - _uPrev[1]) * (float)_uPos});
+			_uPos -= 1.0; _uPrev[0] = _wL[j]; _uPrev[1] = _wR[j];
+		}
+		if (!_wetPrimed) { for (int k = 0; k < 8; k++) _wet.push_front({0, 0}); _wetPrimed = true; }
+		for (int i = 0; i < frames && !_wet.empty(); i++) {
+			_gmF[i * 2] += _wet.front()[0]; _gmF[i * 2 + 1] += _wet.front()[1]; _wet.pop_front();
+		}
+	}
+	// The soundfont side through filters like the MT-32's output stage (which Munt applies to its own side).
+	struct Biquad {
+		float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+		float run(float x) { float y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
+		static Biquad lowPass(float hz, float q) {
+			const float w = 2 * (float)M_PI * hz / kSampleRate, c = std::cos(w), a = std::sin(w) / (2 * q), n = 1 + a;
+			Biquad b; b.b0 = (1 - c) / 2 / n; b.b1 = (1 - c) / n; b.b2 = b.b0; b.a1 = -2 * c / n; b.a2 = (1 - a) / n; return b;
+		}
+		static Biquad highShelf(float hz, float db) {
+			const float A = std::pow(10.f, db / 40), w = 2 * (float)M_PI * hz / kSampleRate, c = std::cos(w), s = std::sin(w);
+			const float al = s / 2 * std::sqrt(2.f), r = 2 * std::sqrt(A) * al, n = (A + 1) - (A - 1) * c + r;
+			Biquad b;
+			b.b0 = A * ((A + 1) + (A - 1) * c + r) / n; b.b1 = -2 * A * ((A - 1) + (A + 1) * c) / n;
+			b.b2 = A * ((A + 1) + (A - 1) * c - r) / n; b.a1 = 2 * ((A - 1) - (A + 1) * c) / n; b.a2 = ((A + 1) - (A - 1) * c - r) / n;
+			return b;
+		}
+	};
+	void setEq(float shelfHz, float shelfDb, float lowPassHz) {
+		for (auto &side : _eq) {
+			side.clear();
+			if (shelfDb != 0) side.push_back(Biquad::highShelf(shelfHz, shelfDb));
+			if (lowPassHz > 0) side.push_back(Biquad::lowPass(lowPassHz, 0.707f));
+		}
+		for (int i = 0; i < 2; i++) _eqDry[i] = _eq[i];
+	}
+	void tick() override { _gm->tick(); _la->tick(); if (_gmDry) _gmDry->tick(); }
+	void reverb(int v) override { _la->reverb(v); }
+private:
+	Synth &at(int ch, int key) {
+		if ((ch & 15) == 9) return rhythmOnLa || (key >= 0 && key < (int)rhythmKeyLa.size() && rhythmKeyLa[key]) ? *_la
+		                         : _gmDry && key >= 0 && key < 128 && _dryKey[key] ? *_gmDry : *_gm;
+		if (ch < (int)_onLa.size() && _onLa[ch]) return *_la;
+		return _gmDry && ch < (int)_dry.size() && _dry[ch] ? *_gmDry : *_gm;
+	}
+	std::unique_ptr<Synth> _gm, _la;
+	std::vector<bool> _laPatch, _onLa;
+	float _laGain;
+	std::vector<int16_t> _buf, _gmBuf;
+	std::vector<Biquad> _eq[2], _eqDry[2];
+	std::unique_ptr<Synth> _gmDry;
+	std::vector<bool> _dry;
+	bool _dryKey[128] = {};
+	std::vector<float> _gmF;
+	std::unique_ptr<MT32Emu::BReverbModel> _rv;
+	int _rvMode = -1, _rvTime = -1, _rvLevel = -1; bool _rvMt32 = false;
+	double _dPos = -1, _uPos = 0;
+	float _dPrev[2] = {}, _uPrev[2] = {};
+	std::vector<MT32Emu::Bit16s> _inL, _inR, _wL, _wR;
+	std::deque<std::array<float, 2>> _wet;
+	bool _wetPrimed = false;
 };
 
 bool fileExists(const std::string &p) { return std::ifstream(p, std::ios::binary).good(); }
@@ -193,7 +547,7 @@ struct SoundSystem::Playing {
 SoundSystem::SoundSystem(const ResourceManager &rm) : _rm(rm) {
 	_devices = {
 		{"sb", "AdLib / Sound Blaster FM (OPL2)", DeviceKind::Music, 0x00, false, "OPL2 FM synthesis; AdLib and Sound Blaster FM are the same chip"},
-		{"mt32", "Roland MT-32", DeviceKind::Music, 0x0c, true, "emulated with Munt when the MT-32 ROM files are present, otherwise MT-32 timbres mapped onto a General MIDI soundfont"},
+		{"mt32", "Roland MT-32", DeviceKind::Music, 0x0c, true, "emulated with Munt when the MT-32 ROM files are present; otherwise the game's own MT-32 timbres through Munt's synthesis with stand-in samples from the soundfont, and the module's built-in ones mapped onto General MIDI"},
 		{"gm", "General MIDI (soundfont)", DeviceKind::Music, 0x0c, true, "General MIDI soundfont synthesizer"},
 		{"pas", "Pro Audio Spectrum (stereo FM)", DeviceKind::Music, 0x00, false, "two OPL2 chips, left and right, with the channels' pan split between them as Sierra's proaudio.drv does"},
 		{"cms", "Creative Music System / Game Blaster", DeviceKind::Music, 0x09, false, "two SAA1099 chips, 12 voices, stereo, as Sierra's cms.drv plays them"},
@@ -311,6 +665,167 @@ std::vector<std::string> SoundSystem::mt32RomDirs() const {
 	return d;
 }
 
+void SoundSystem::setGmTune(int patch, int prog, int shift, float gain) {
+	if (patch < 0 || patch > 127) return;
+	_bank->tune[patch] = {prog, shift, gain};
+}
+
+// Resampling for the stand-in waves: 16-tap windowed sinc, lowpassed below the lower of the two rates. src(i) gives
+// source sample i (the caller handles loops and ends).
+template <class Src> static float sincAt(const Src &src, double pos, double cutoff) {
+	const int taps = 8;
+	const int i0 = (int)std::floor(pos);
+	double sum = 0, wsum = 0;
+	for (int k = i0 - taps + 1; k <= i0 + taps; k++) {
+		const double x = pos - k;
+		const double s = x == 0 ? 1 : std::sin(3.14159265358979 * x * cutoff) / (3.14159265358979 * x * cutoff);
+		const double w = 0.5 + 0.5 * std::cos(3.14159265358979 * x / taps);
+		sum += src(k) * s * w;
+		wsum += s * w;
+	}
+	return (float)(wsum != 0 ? sum / wsum * 1.0 : 0);
+}
+
+bool SoundSystem::soundfontWave(const Mt32WaveSpec &s, Mt32Wave &w) {
+	if (!_sfBase) {
+		const std::string sf = findSoundfont();
+		if (sf.empty() || !(_sfBase = tsf_load_filename(sf.c_str()))) return false;
+		_sfBasePath = sf;
+	}
+	tsf *f = (tsf *)_sfBase;
+	const int pi = tsf_get_presetindex(f, s.bank, s.preset);
+	if (pi < 0) return false;
+	const tsf_preset &pr = f->presets[pi];
+	const tsf_region *r = nullptr;
+	for (int i = 0; i < pr.regionNum && !r; i++)
+		if (pr.regions[i].lokey <= s.key && s.key <= pr.regions[i].hikey && pr.regions[i].lovel <= 100 && 100 <= pr.regions[i].hivel) r = &pr.regions[i];
+	if (!r || r->end <= r->offset + 64 || !r->sample_rate) return false;
+	const float *S = f->fontSamples;
+	const double sr = r->sample_rate, f0c = 440.0 * std::pow(2.0, (r->pitch_keycenter - r->transpose - r->tune / 100.0 - 69) / 12.0);
+	const bool srcLoops = r->loop_end > r->loop_start + 16 && r->loop_end <= r->end;
+	double f0n = f0c;   // the stand-in's pitch played at 32 kHz
+	w.number = s.wave;
+	w.loop = s.loop;
+	w.samples.clear();
+	if (s.loop) {   // the MT-32 loops the whole wave: one loop of the soundfont's sample, stretched to 2K << n samples
+		if (!srcLoops) return false;
+		const int len = (int)(r->loop_end - r->loop_start);
+		const double l32 = len * 32000.0 / sr;
+		const int reps = std::max(1, (int)std::ceil(2048 / l32));
+		int exp = (int)std::lround(std::log2(l32 * reps / 2048));
+		exp = std::max(0, std::min(3, exp));
+		const int T = 2048 << exp;
+		const double step = (double)len * reps / T;
+		auto src = [&](int k) { k %= len; if (k < 0) k += len; return S[r->loop_start + k]; };
+		for (int i = 0; i < T; i++) w.samples.push_back(sincAt(src, i * step, std::min(1.0, 1 / step)));
+		f0n = f0c * ((double)len * reps / sr) / (T / 32000.0);
+	} else {   // a one-shot as long as the MT-32's, the soundfont's loop played on if it is shorter
+		const double step = sr / 32000.0;
+		auto src = [&](int k) -> float {
+			if (k < 0) return 0;
+			long p = (long)r->offset + k;
+			if (srcLoops && p >= (long)r->loop_end) p = r->loop_start + (p - r->loop_start) % (r->loop_end - r->loop_start);
+			return p < (long)r->end ? S[p] : 0;
+		};
+		for (int i = 0; i < s.length; i++) w.samples.push_back(sincAt(src, i * step, std::min(1.0, 1 / step)));
+		for (int i = 0; i < 64 && i < s.length; i++) w.samples[s.length - 1 - i] *= i / 64.0f;
+	}
+	double e = 0;
+	for (float v : w.samples) e += (double)v * v;
+	const double rms = std::sqrt(e / std::max<size_t>(1, w.samples.size()));
+	if (rms < 1e-6) return false;
+	for (float &v : w.samples) v = std::max(-0.99f, std::min(0.99f, (float)(v * s.rms / rms)));
+	double pitch = s.f60 > 0 ? 20480 + 4096 * std::log2(s.f60 / f0n) : s.speedPitch - 4096 * std::log2(f0n / f0c);
+	w.pitch = (int)std::max(0.0, std::min(65535.0, std::round(pitch)));
+	return true;
+}
+
+// Our own tone shaping of a stand-in wave (fitted to how the game's patches sound through Munt with the ROMs, no Roland
+// data): gains in dB at 100 Hz .. 12.8 kHz in octaves (of the wave's 32 kHz playback), then a gain curve in dB over
+// the wave (at its start, 1/3, 2/3 and end), its loudness kept.
+struct WaveEq { int wave; float db[8]; float env[4]; };
+static const WaveEq kMt32WaveEq[] = {
+#include "mt32_waveeq.inc"
+	{-1, {}, {}},
+};
+
+static void eqWave(Mt32Wave &w, const float *db, const float *env) {
+	struct Bq { double b0, b1, b2, a1, a2, z1 = 0, z2 = 0; double run(double x) { double y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; } };
+	std::vector<Bq> bands;
+	for (int i = 0; i < 8; i++) {
+		if (db[i] == 0) continue;
+		const double A = std::pow(10.0, db[i] / 40), w0 = 2 * M_PI * (100 << i) / 32000.0, al = std::sin(w0) / (2 * 1.0), c = std::cos(w0);
+		const double n = 1 + al / A;
+		bands.push_back({(1 + al * A) / n, -2 * c / n, (1 - al * A) / n, -2 * c / n, (1 - al / A) / n});
+	}
+	if (w.samples.empty()) return;
+	double e0 = 0, e1 = 0;
+	for (float v : w.samples) e0 += (double)v * v;
+	auto pass = [&](bool keep) {
+		for (float &v : w.samples) {
+			double x = v;
+			for (Bq &b : bands) x = b.run(x);
+			if (keep) v = (float)x;
+		}
+	};
+	if (!bands.empty()) {
+		if (w.loop) pass(false);   // a looping wave: start from the filter's state at the loop's end, so the loop stays seamless
+		pass(true);
+	}
+	if (!w.loop && (env[0] || env[1] || env[2] || env[3])) {   // a looping wave keeps its level (the loop must stay seamless)
+		const size_t n = w.samples.size();
+		for (size_t i = 0; i < n; i++) {
+			const float x = 3.0f * i / std::max<size_t>(1, n - 1);
+			const int j = std::min(2, (int)x);
+			const float db = env[j] + (env[j + 1] - env[j]) * (x - j);
+			w.samples[i] *= std::pow(10.0f, db / 20);
+		}
+	}
+	for (float v : w.samples) e1 += (double)v * v;
+	const float g = e1 > 0 ? (float)std::sqrt(e0 / e1) : 1.0f;
+	for (float &v : w.samples) v = std::max(-0.99f, std::min(0.99f, v * g));
+}
+
+std::vector<Mt32Wave> SoundSystem::standInWaves() {
+	std::vector<WaveEq> eq(std::begin(kMt32WaveEq), std::end(kMt32WaveEq));
+	if (const char *path = getenv("JONES_WAVE_EQ")) {   // testing: "wave db0 .. db7" lines instead
+		eq.clear();
+		std::ifstream in(path);
+		std::string line;
+		while (std::getline(in, line)) {   // "wave db0 .. db7 [env0 .. env3]"
+			WaveEq e{};
+			std::istringstream ls(line);
+			if (!(ls >> e.wave)) continue;
+			for (float &d : e.db) ls >> d;
+			for (float &d : e.env) if (!(ls >> d)) d = 0;
+			eq.push_back(e);
+		}
+	}
+	std::vector<Mt32Wave> waves;
+	for (const Mt32WaveSpec &ws : kMt32StandIns) {
+		Mt32Wave w;
+		if (!soundfontWave(ws, w)) continue;
+		for (const WaveEq &e : eq) if (e.wave == w.number) eqWave(w, e.db, e.env);
+		waves.push_back(std::move(w));
+	}
+	return waves;
+}
+
+std::unique_ptr<Synth> SoundSystem::makeNoRomMt32(const std::vector<Mt32Wave> &waves, const std::vector<Mt32Timbre> &timbres) {
+	std::vector<uint8_t> d;
+	if (const ResEntry *e = _rm.find((uint8_t)ResType::Patch, 1)) _rm.read(*e, d);
+	return makeMt32SynthNoRom(waves, timbres, d);
+}
+
+std::string SoundSystem::patchInfo(int patch) const {
+	if (!_bank->loaded || patch < 0 || patch > 127) return "";
+	const PatchBank::Entry &e = _bank->patch[patch];
+	char b[128];
+	snprintf(b, sizeof b, "group %d number %d keyshift %d gm %d drum %d timbre '%s'", e.group, e.number, e.keyShift - 24,
+	         _bank->gmProgram(e), _bank->drumPatch(e), e.group == 2 ? _bank->timbreName[e.number & 63].c_str() : "");
+	return b;
+}
+
 std::unique_ptr<Synth> SoundSystem::makeSynth(const std::string &key) {
 	// The CD and floppy releases ship different revisions of the drivers; follow the music data's release.
 	const bool cd = _rm.hasSet(0) || _rm.hasSet(1) ? _rm.policy().sound == 1 : _rm.layout() == "4/28";
@@ -348,6 +863,66 @@ std::unique_ptr<Synth> SoundSystem::makeSynth(const std::string &key) {
 		tsf *f = tsf_copy((tsf *)_sfBase);
 		if (!f) return nullptr;
 		_sfPath = sf;
+		// MT-32 without ROM files: the game's own timbres (the patches naming one) through Munt's synthesis with stand-in
+		// waves from the soundfont, the module's built-in timbres and the rhythm part on the soundfont as GM.
+		// JONES_LA_PATCHES="5,46,..." picks the patches instead (testing), JONES_LA_PATCHES=none turns it off.
+		if (key == "mt32" && _bank->loaded) {
+			std::vector<bool> la(128, false), rhythmLa(128, false);
+			const char *lp = getenv("JONES_LA_PATCHES");
+			if (lp) {
+				for (const char *q = lp; *q;) { char *e; long p = strtol(q, &e, 10); if (e == q) break; if (p >= 0 && p < 128) la[p] = true; q = *e ? e + 1 : e; }
+			} else {
+				std::vector<bool> fitted(256, false);
+				for (const Mt32Timbre &t : fittedTimbres()) fitted[t.index & 255] = true;
+				for (int p = 0; p < 128; p++) {
+					const PatchBank::Entry &e = _bank->patch[p];
+					// The game's own timbres, but not its drums: their stand-in waves are pitched samples, a tone on a drum.
+					la[p] = (e.group == 2 && !_bank->drumPatch(e)) || (e.group < 2 && fitted[(e.group * 64 + e.number) & 127]) ||
+					        (e.group == 3 && e.number < 30 && fitted[128 + e.number]);
+				}
+			}
+			{
+				std::vector<bool> fitted(256, false);
+				for (const Mt32Timbre &t : fittedTimbres()) fitted[t.index & 255] = true;
+				for (int k = 0; k < 128; k++) {   // rhythm keys whose ROM rhythm timbre we have a timbre of our own for
+					const int t = _bank->rhythmTimbre[k];
+					rhythmLa[k] = t >= 64 && t < 64 + 30 && fitted[128 + t - 64];
+				}
+			}
+			std::vector<Mt32Wave> waves = standInWaves();
+			// Testing: JONES_LA_ROMS=<dir> uses Munt with those ROMs for the Munt side (to measure what the stand-ins cost).
+			std::unique_ptr<Synth> m;
+			if (const char *rd = getenv("JONES_LA_ROMS")) {
+				std::vector<uint8_t> d;
+				if (const ResEntry *e = _rm.find((uint8_t)ResType::Patch, 1)) _rm.read(*e, d);
+				m = makeMt32Synth(findMt32Roms({rd}), d);
+			} else if (std::find(la.begin(), la.end(), true) != la.end()) {
+				m = makeNoRomMt32(waves, getenv("JONES_NO_FITTED") ? std::vector<Mt32Timbre>{} : fittedTimbres());
+			}
+			if (m) {
+				auto gmSide = std::make_unique<TsfSynth>(f, _bank);
+				gmSide->mt32Drums = getenv("JONES_NO_DRUMTRIM") == nullptr;
+				auto h = std::make_unique<HybridSynth>(std::move(gmSide), std::move(m), la,
+				                                       getenv("JONES_LA_GAIN") ? (float)atof(getenv("JONES_LA_GAIN")) : 1.0f);
+				h->rhythmOnLa = getenv("JONES_LA_RHYTHM") != nullptr;
+				// The module's reverb on the soundfont side too (testing: JONES_GM_REVERB=0 turns it off).
+				h->gmReverb = getenv("JONES_GM_REVERB") ? atoi(getenv("JONES_GM_REVERB")) != 0 : true;
+				if (h->gmReverb) {
+					if (tsf *f2 = tsf_copy((tsf *)_sfBase)) {
+						auto dry = std::make_unique<TsfSynth>(f2, _bank);
+						dry->mt32Drums = getenv("JONES_NO_DRUMTRIM") == nullptr;
+						h->setDry(std::move(dry));
+					}
+				}
+				h->rhythmKeyLa = rhythmLa;
+				{   // Matched to the MT-32's output over the test songs. Testing: JONES_GM_EQ="shelfHz:shelfDb:lowPassHz".
+					float sh = 1200, sd = -3, lp = 10000;
+					if (const char *q = getenv("JONES_GM_EQ")) sscanf(q, "%f:%f:%f", &sh, &sd, &lp);
+					h->setEq(sh, sd, lp);
+				}
+				return h;
+			}
+		}
 		return std::make_unique<TsfSynth>(f, _bank);
 	}
 	return nullptr;

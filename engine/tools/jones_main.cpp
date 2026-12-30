@@ -14,7 +14,9 @@
 #include "chatlog.h"
 #include "update_ui.h"
 #include "version.h"
+#include <chrono>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <SDL.h>
 #include <cstdio>
@@ -318,7 +320,7 @@ int main(int argc, char **argv) {
 	}
 	if (cfg.floppy.empty() && cfg.cd.empty()) {
 		fprintf(stderr, "usage: %s <game folder> [<second game folder>] [--music KEY] [--speech KEY] [--scale N] [--list-sound]\n"
-		                "Give a floppy folder, a CD folder, or both (then F5 swaps and F6 opens the settings menu).\n", argv[0]);
+		                "Give a floppy folder, a CD folder, or both (then Esc > Assets switches between them).\n", argv[0]);
 		return 2;
 	}
 	// Policies pointing at a missing build fall back to the one that exists.
@@ -745,6 +747,9 @@ int main(int argc, char **argv) {
 			saves = registerSaveKernels(*vm, *gfx, assetKey);
 			registerRules(*vm, *gfx);
 		registerDeterminism(*vm, *gfx);
+			// A new local game draws fresh luck, as the original seeded its Random from the PC clock. A restored save
+			// brings its own generator state, and online games reseed with the game's seed below.
+			vm->seedRandom((uint32_t)std::random_device{}() ^ (uint32_t)std::chrono::system_clock::now().time_since_epoch().count());
 			gfx->notice = [&](const std::string &m) { showNotice(fe, "HOUSE RULE", m); };
 			gfx->caption = [&]() {   // the CD's spoken lines as text (Settings > Sound > Captions), in the game's bubble
 				// With floppy speech data the lines are silent: their text is always shown, as the floppy printed it.
@@ -789,8 +794,18 @@ int main(int argc, char **argv) {
 						snd.cdLineLengths = true;   // and every line lasts its CD length, whatever the speech output or disc image
 						saves->disabled = true;   // online games leave no save files
 						gfx->playerLabel = [names](int p) { return p >= 1 && p <= (int)names.size() ? names[p - 1] : "PLAYER " + std::to_string(p); };
-						vm->seedRandom(0x4a6f6e00u + (uint32_t)gid);   // every client starts the same timeline
-						gfx->timeBase = 1700000000LL + (long long)gid * 3600;
+						// Every client starts the same timeline. From replay rules 8 its seed is the one the server picked at
+						// random when the game was made (the game id was guessable); older games keep the id-based seed, and so
+						// does a game made before the server had seeds (it reads 0 there: it must not change seed mid-game).
+						const Json &sj = g.json["seed"];
+						if (rev >= 8 && sj.type == Json::Num && sj.n >= 1) {
+							const uint32_t seed = (uint32_t)(uint64_t)sj.n;
+							vm->seedRandom(seed);
+							gfx->timeBase = 1700000000LL + (long long)(seed % (3650u * 86400u));   // a start time within ten years
+						} else {
+							vm->seedRandom(0x4a6f6e00u + (uint32_t)gid);
+							gfx->timeBase = 1700000000LL + (long long)gid * 3600;
+						}
 						TurnPlay::Hooks hk;
 						hk.mute = [&](bool m) { snd.musicGain(m ? 0 : cfg.volMusic); snd.sfxGain(m ? 0 : cfg.volSfx); snd.speechGain(m ? 0 : cfg.volSpeech); };
 						hk.speaking = [&]() { return snd.speechPosition() >= 0; };
